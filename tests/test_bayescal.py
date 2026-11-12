@@ -342,3 +342,25 @@ def test_bayes_is_an_option_of_gscale(uvfits_file):
     # The defaults spelt out are not "given".
     assert set(o.gscale(models=("gauss1", "gauss2", "gauss3"), apply=True, quiet=False, verbose=False)["gains"]) \
         == set(o.antennas)
+
+
+def test_a_stuck_fit_with_more_components_falls_back_on_the_simpler_one():
+    """RM015: gauss2 without T6 ended at chi-squared 1.19e6 against gauss1's 0.97e6 and asked T6 for x0.55."""
+    from difmapy.bayescal import _nested_fallback
+
+    def run(model, exclude, chisq, value, ok=True):
+        return {"model": model, "exclude": exclude, "ok": ok, "chisq": chisq, "chisq_before": 2 * chisq,
+                "ndata": 100, "nparam": 4, "logg": np.full((1, 2), value)}
+
+    specs = [ModelSpec.parse(m) for m in ("current", "gauss1", "gauss2", "gauss3", "point1")]
+    results = [run("current", None, 9.0, 0.0), run("gauss1", None, 9.0, 0.0), run("gauss2", None, 8.9, 0.1),
+               run("gauss3", None, 10.5, 0.3), run("gauss1", "T6", 9.7, -0.2), run("gauss2", "T6", 11.9, -0.6),
+               run("gauss3", "T6", 0.0, 0.0, ok=False), run("point1", "T6", 5.0, 0.9)]
+    replaced = _nested_fallback(results, specs)
+    assert replaced == {("gauss3", None): "gauss2", ("gauss2", "T6"): "gauss1", ("gauss3", "T6"): "gauss1"}
+    by = {(r["model"], r["exclude"]): r for r in results}
+    assert by[("gauss2", "T6")]["chisq"] == 9.7 and by[("gauss2", "T6")]["logg"][0, 0] == -0.2
+    assert by[("gauss3", "T6")]["ok"] and by[("gauss3", "T6")]["fallback"] == "gauss1"
+    assert by[("gauss3", None)]["logg"][0, 0] == 0.1 and by[("gauss3", None)]["nparam"] == 4
+    assert by[("gauss2", None)]["chisq"] == 8.9 and "fallback" not in by[("gauss2", None)]   # better: its own
+    assert "fallback" not in by[("point1", "T6")]                 # another kind: not nested in the Gaussians

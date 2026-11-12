@@ -276,6 +276,51 @@ def _one_run(base, spec, exclude, st):
     return out
 
 
+#: A fit with more components may end this much (fractionally) above a simpler one of its family on the same
+#: stations before it counts as stuck: phase self-calibration and gscale follow the fit, so the nesting holds only
+#: approximately.
+NESTED_TOLERANCE = 0.002
+
+#: What a run that fell back on a simpler model of its family takes from it.
+_RUN_RESULTS = ("logg", "chisq", "chisq_before", "ndata", "ncomp", "model_flux", "antenna_rchisq_before",
+                "antenna_rchisq", "antenna_nvis", "antenna_mismatch", "state")
+
+
+def _nested_fallback(results, specs) -> dict:
+    """Replace every run of N Gaussians (point sources) that fits worse than one of fewer of the same kind on the
+    same stations by that better run, in place; returns ``{(model, exclude): model it fell back on}``.
+
+    N components can do whatever N-1 do (one more of zero flux), so ending worse means `modelfit` stuck in a local
+    minimum, and its corrections - of the left-out station above all, set against a model it did not shape - are
+    those of a wrong model: RM015, phase calibrator J1419+3821, gauss2 without T6 ended at chi-squared 1.19e6
+    against 0.97e6 for gauss1 on the same data and asked T6 for x0.55, where gauss1 and the full array agree on
+    x0.8-0.9; the applied x0.67 trebled T6's misfit. The run keeps its own parameter count, so the BIC still
+    charges it for components it does not use.
+    """
+    by_key = {(r["model"], r["exclude"]): r for r in results}
+    order = sorted((s for s in specs if s.kind in ("gauss", "point")), key=lambda s: (s.kind, s.n))
+    replaced = {}
+    for spec in order:
+        simpler = [s.name for s in order if s.kind == spec.kind and s.n < spec.n]
+        if not simpler:
+            continue
+        for (name, exclude), run in by_key.items():
+            if name != spec.name:
+                continue
+            candidates = [by_key[(s, exclude)] for s in simpler
+                          if (s, exclude) in by_key and by_key[(s, exclude)]["ok"]]
+            if not candidates:
+                continue
+            best = min(candidates, key=lambda r: r["chisq"])
+            if run["ok"] and run["chisq"] <= best["chisq"] * (1.0 + NESTED_TOLERANCE):
+                continue
+            run.update({k: best[k] for k in _RUN_RESULTS if k in best})
+            run.update(ok=True, fallback=best.get("fallback", best["model"]))
+            run.pop("error", None)
+            replaced[(name, exclude)] = run["fallback"]
+    return replaced
+
+
 # ----------------------------------------------------------------------
 # the statistics
 # ----------------------------------------------------------------------
@@ -879,6 +924,11 @@ def _run(obs, models=DEFAULT_MODELS, prior_sigma=0.10, outlier_sigma=1.0, jackkn
         futs = [pool.submit(_one_run, base, s, e, st) for s, e in jobs]
         for f in as_completed(futs):
             results.append(f.result())
+
+    fallbacks = _nested_fallback(results, specs)
+    if fallbacks and verbose:
+        print("gscale (Bayes): fits stuck above a simpler model of their family, replaced by it: "
+              + ", ".join(f"{m}{'' if e is None else ' without ' + e} -> {f}" for (m, e), f in fallbacks.items()))
 
     model_names = [s.name for s in specs]
     mi = {m: i for i, m in enumerate(model_names)}
