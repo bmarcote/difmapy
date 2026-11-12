@@ -2765,6 +2765,37 @@ class Observation:
                 nt, nif, nant).copy(),
         }
 
+    def set_gains(self, amp, phs=None, bad=None):
+        """Replace the whole gain table and re-calibrate the data with it (the raw data are never modified).
+
+        This is how a gain table edited outside difmap - e.g. self-calibration solutions normalised or smoothed
+        before they are exported with `savecaltable` - becomes the one the data are calibrated with, so that the
+        images made afterwards match the exported table. Weights follow the gains as in difmap (``1/|g|^2``).
+        Hand-flagged solutions (`flag_solutions`) are forgotten: the new table replaces them.
+
+        Parameters
+        ----------
+        amp : numpy.ndarray
+            Gain amplitudes, of shape [ntimes, nif, nant] (`gain_snapshot` gives the current ones).
+        phs : numpy.ndarray | None, default None
+            Gain phases in radians, same shape; None keeps the current phases.
+        bad : numpy.ndarray | None, default None
+            Boolean, same shape: entries whose data are flagged. None keeps the current ones.
+        """
+        shape = self._gain_shape()
+        cur_amp, cur_phs, cur_bad = (np.asarray(x) for x in self._core.gains())
+        amp = np.asarray(amp, dtype=np.float64)
+        phs = cur_phs.reshape(shape) if phs is None else np.asarray(phs, dtype=np.float64)
+        bad = cur_bad.reshape(shape) if bad is None else np.asarray(bad, dtype=bool)
+        for label, value in (("amp", amp), ("phs", phs), ("bad", bad)):
+            if value.shape != shape:
+                raise ValueError(f"{label} must have shape {shape} (ntimes, nif, nant), not {value.shape}")
+        self._forget_solution_flags()
+        self._core.set_gains(np.ascontiguousarray(amp.ravel(), np.float32),
+                             np.ascontiguousarray(phs.ravel(), np.float32),
+                             np.ascontiguousarray(bad.ravel(), bool))
+        self._dirty()
+
     #: `savecaltable` output formats, by the names it accepts.
     CALTABLE_FORMATS = {"casa": ("casa",), "aips": ("aips",),
                         "both": ("casa", "aips")}
