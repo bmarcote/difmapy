@@ -75,7 +75,7 @@ def export_warnings(obs) -> list[str]:
 def from_gain_table(obs, since=None) -> GainSolutions:
     """The accumulated gain table, one solution per integration.
 
-    `since` (from `Observation.gain_snapshot()`) exports only what has been accumulated after that snapshot, by dividing out the corrections that were already in place.
+    `since` (from `Observation.gain_snapshot()`) exports only what has been accumulated after that snapshot, by dividing out the corrections that were already in place; `used` then marks the entries that got a solution after the snapshot, so that `flag_uncalibrated` flags the times a later self-calibration had no data, even where an earlier correction (a gscale, applied to every integration) was in place.
     """
     core = obs._core
     nant = len(core.antenna_names)
@@ -97,7 +97,17 @@ def from_gain_table(obs, since=None) -> GainSolutions:
             )
         amp = np.where(amp0 != 0, amp / np.where(amp0 != 0, amp0, 1.0), amp)
         phs = phs - phs0
-        # `used` still means "a solution was applied here".
+        if since.get("nsol") is not None:
+            nsol0 = np.asarray(since["nsol"])
+            if nsol0.shape != amp.shape:
+                raise ValueError(
+                    "the gain snapshot does not match this observation "
+                    f"(snapshot {nsol0.shape}, now {amp.shape})"
+                )
+            nsol = np.asarray(core.gains_solved()).reshape(ntimes, nif, nant)
+            used = nsol > nsol0
+        # A snapshot without the counts (an older difmapy) leaves `used` as
+        # "a solution was ever applied here".
 
     # Solution interval: the integration length, from the data.
     inttime = np.asarray(core.inttimes(), dtype=np.float64)

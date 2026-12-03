@@ -17,6 +17,17 @@
   (add `--release` for anything where speed matters — the debug build
   is ~10x slower, which shows on 4096-pixel maps)
 - Rust tests: `cargo test -p difmap-core`
+- On macOS (2026-12) one `pytest tests/` process segfaults in Qt
+  rendering (`plots/base.py` `render`) once the plot/dashboard tests run
+  after the rest - with or without local changes. Each GUI file
+  (`test_plots`, `test_plot_output`, `test_dashboard`, `test_macapp`)
+  passes on its own: run those separately and the rest with them
+  `--ignore`d and `-k "not dashboard"`.
+- Gain table: `used` says a correction was ever applied at an entry,
+  `nsol` (`gains_solved()`) how many. An export `since=` a snapshot
+  marks as used only `nsol > snapshot["nsol"]`, so a gscale applied to
+  every integration before a self-cal does not make the times the
+  self-cal had no data look solved (`flag_uncalibrated` flags them).
 - Python tests: `<venv>/bin/python3 -m pytest tests/ -q`
   (plot tests self-configure offscreen Qt; the user environment sets
   `QT_QPA_PLATFORMTHEME=gtk3` which aborts without a display, so the

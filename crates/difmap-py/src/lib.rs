@@ -892,6 +892,7 @@ impl CoreObservation {
                         g.amp[gi] *= a;
                         g.phs[gi] += p;
                         g.used[gi] = true;
+                        g.nsol[gi] = g.nsol[gi].saturating_add(1);
                     }
                 }
             }
@@ -908,7 +909,10 @@ impl CoreObservation {
     /// Replace the gain table's corrections and bad flags, each flat in
     /// `gains()` order [ntimes, nif, nant], and re-apply the calibration
     /// to the raw data (which is never modified, so this can be done
-    /// any number of times). The "solved" marks are left as they are.
+    /// any number of times). The "solved" marks are left as they are; a
+    /// solved entry whose correction changes counts as one more
+    /// correction there (`gains_solved`), so an export since an earlier
+    /// snapshot includes the edit.
     /// This is how solutions edited by hand (corplot) are put back.
     fn set_gains(
         &mut self,
@@ -936,6 +940,11 @@ impl CoreObservation {
         );
         py.detach(|| {
             let g = &mut self.ob.gains;
+            for gi in 0..n {
+                if g.used[gi] && (g.amp[gi] != amp[gi] || g.phs[gi] != phs[gi]) {
+                    g.nsol[gi] = g.nsol[gi].saturating_add(1);
+                }
+            }
             g.amp = amp;
             g.phs = phs;
             g.bad = bad;
@@ -1358,6 +1367,13 @@ impl CoreObservation {
     /// calibration tables to tell solved from untouched gains).
     fn gains_used<'py>(&self, py: Python<'py>) -> Bound<'py, PyArray1<bool>> {
         PyArray1::from_vec(py, self.ob.gains.used.clone())
+    }
+
+    /// How many corrections have been applied at each entry, in the same
+    /// [ntimes, nif, nant] order as `gains()`: compared with a snapshot,
+    /// where a solution was applied after it.
+    fn gains_solved<'py>(&self, py: Python<'py>) -> Bound<'py, PyArray1<u32>> {
+        PyArray1::from_slice(py, &self.ob.gains.nsol)
     }
 
     /// Integration index of each row, `[nrow]`.

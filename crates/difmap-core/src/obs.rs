@@ -89,6 +89,13 @@ pub struct GainTable {
     /// True where a self-cal solution has been applied (used by the
     /// amplitude normalization, like difmap's negative-amp_cor marker).
     pub used: Vec<bool>,
+    /// How many corrections have been applied at each entry (a self-cal
+    /// solution with weight, a constant factor). `used` only says
+    /// whether any was; comparing the count with a snapshot's says what
+    /// was solved after it, which an export of the later calibration
+    /// alone needs (a gscale applied everywhere first would otherwise
+    /// make every entry look solved).
+    pub nsol: Vec<u32>,
 }
 
 impl GainTable {
@@ -102,6 +109,7 @@ impl GainTable {
             phs: vec![0.0; n],
             bad: vec![false; n],
             used: vec![false; n],
+            nsol: vec![0; n],
         }
     }
 
@@ -123,6 +131,7 @@ impl GainTable {
         }
         if do_amp && do_phs {
             self.used.fill(false);
+            self.nsol.fill(0);
         }
     }
 }

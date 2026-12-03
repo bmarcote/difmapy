@@ -425,6 +425,7 @@ fn apply_cors(
             }
             if cors[li].weight > 0.0 {
                 ob.gains.used[gi] = true;
+                ob.gains.nsol[gi] = ob.gains.nsol[gi].saturating_add(1);
             }
         }
     }

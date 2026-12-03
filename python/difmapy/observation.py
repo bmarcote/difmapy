@@ -2754,7 +2754,8 @@ class Observation:
         Returns
         -------
         dict
-            `amp`, `phs` (radians) and the boolean `used`, each of shape (ntimes, nif, nant).
+            `amp`, `phs` (radians), the boolean `used` and `nsol` (how many corrections each entry has had, so that an
+            export since the snapshot knows where a solution was applied after it), each of shape (ntimes, nif, nant).
         """
         amp, phs, _ = (np.asarray(x) for x in self._core.gains())
         nt, nif, nant = self._core.ntimes, self.nif, len(self.antennas)
@@ -2762,6 +2763,8 @@ class Observation:
             "amp": amp.reshape(nt, nif, nant).astype(np.float64).copy(),
             "phs": phs.reshape(nt, nif, nant).astype(np.float64).copy(),
             "used": np.asarray(self._core.gains_used()).reshape(
+                nt, nif, nant).copy(),
+            "nsol": np.asarray(self._core.gains_solved()).reshape(
                 nt, nif, nant).copy(),
         }
 
