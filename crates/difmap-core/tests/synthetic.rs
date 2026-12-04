@@ -527,3 +527,39 @@ fn invert_is_bit_identical_with_one_or_four_threads() {
     assert_eq!(a.map, b.map);
     assert_eq!(a.beam, b.beam);
 }
+
+/// A component whose restoring box misses the map (a modelfit that wandered 100 arcsec away, in any
+/// direction), or with a non-finite position or size, adds nothing and returns at once. The clipped box of
+/// one wholly before the map used to wrap to ~1.8e19 pixels when cast to usize: `restore` never returned.
+#[test]
+fn restore_skips_components_off_the_map() {
+    use difmap_core::model::CmpType;
+    let cell = 0.5 * MAS;
+    let ob = synthetic_obs(1.0, 0.0, 0.0);
+    let mut ob = ob;
+    ob.stream = Some(Stream::select(&ob, Stokes::I, &[]).unwrap());
+    let (nx, ny) = (256usize, 256usize);
+    let geom = MapGeom { nx, ny, xinc: cell, yinc: cell };
+    let mb = invert(&ob, geom, &InvertPars::default()).unwrap();
+    let (bmaj, bmin, bpa) = (mb.e_bmaj, mb.e_bmin, mb.e_bpa);
+    let good = ModComp::delta(1.0, 0.0, 0.0);
+    let reference = restore(&mb, &[good.clone()], bmaj, bmin, bpa, true, false, 4.95e9);
+    let far = (1.0e5 * MAS) as f32;
+    let gauss = |x: f32, y: f32, major: f32| ModComp { ctype: CmpType::Gaussian, major, ..ModComp::delta(0.1, x, y) };
+    let strays = [
+        ModComp::delta(0.1, -far, 0.0),
+        ModComp::delta(0.1, far, 0.0),
+        ModComp::delta(0.1, 0.0, -far),
+        ModComp::delta(0.1, 0.0, far),
+        gauss(-far, -far, (2.0 * MAS) as f32),
+        gauss(0.0, 0.0, f32::INFINITY),
+        gauss(f32::NAN, 0.0, (2.0 * MAS) as f32),
+        ModComp::delta(f32::NAN, 0.0, 0.0),
+    ];
+    let start = std::time::Instant::now();
+    let mut comps = vec![good];
+    comps.extend(strays.iter().cloned());
+    let cln = restore(&mb, &comps, bmaj, bmin, bpa, true, false, 4.95e9);
+    assert!(start.elapsed().as_secs_f64() < 5.0, "restore took {:?}", start.elapsed());
+    assert_eq!(cln, reference, "a component off the map changed the restored image");
+}

@@ -333,8 +333,6 @@ pub fn restore(
         }
         // FWHM -> standard deviations.
         let (cmin, cmaj) = (cmin * bfac, cmaj * bfac);
-        let nxpix = (NSIGMA * cmaj / xinc) as i64;
-        let nypix = (NSIGMA * cmaj / yinc) as i64;
         let minfac = 0.5 / (cmin * cmin);
         let majfac = 0.5 / (cmaj * cmaj);
         let xminor = xinc * cpa.cos();
@@ -343,11 +341,22 @@ pub fn restore(
         let ymajor = yinc * cpa.cos();
         let modx = nx as f64 / 2.0 + cmp.x as f64 / xinc;
         let mody = ny as f64 / 2.0 + cmp.y as f64 / yinc;
-        let (imodx, imody) = (modx as i64, mody as i64);
-        let xa = (imodx - nxpix).max(0) as usize;
-        let xb = (imodx + nxpix).min(nx as i64 - 1) as usize;
-        let ya = (imody - nypix).max(0) as usize;
-        let yb = (imody + nypix).min(ny as i64 - 1) as usize;
+        // The pixel box of the component, clipped to the map: difmap's integer arithmetic, carried in f64.
+        // Cast to usize, a box wholly before the map (a modelfit component that wandered 100 arcsec east)
+        // wrapped its clipped upper end to ~1.8e19 and the loop ran for ever without touching a pixel; a
+        // huge or non-finite size overflowed the same way. Such a component contributes nothing.
+        let (nxpix, nypix) = ((NSIGMA * cmaj / xinc).trunc(), (NSIGMA * cmaj / yinc).trunc());
+        let (imodx, imody) = (modx.trunc(), mody.trunc());
+        let bounds = [imodx - nxpix, imodx + nxpix, imody - nypix, imody + nypix];
+        if !(bounds.iter().all(|b| b.is_finite()) && flux.is_finite()) {
+            continue;
+        }
+        let (xa, xb) = (bounds[0].max(0.0), bounds[1].min((nx - 1) as f64));
+        let (ya, yb) = (bounds[2].max(0.0), bounds[3].min((ny - 1) as f64));
+        if xa > xb || ya > yb {
+            continue; // the box misses the map
+        }
+        let (xa, xb, ya, yb) = (xa as usize, xb as usize, ya as usize, yb as usize);
         let argmax = 0.5 * NSIGMA * NSIGMA;
         for iy in ya..=yb {
             let fy = mody - iy as f64;
