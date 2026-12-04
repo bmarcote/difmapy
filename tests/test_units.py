@@ -270,4 +270,6 @@ def test_format_ra_and_dec():
     assert format_ra(np.radians(359.99999999999)) == "00:00:00.000000"
     assert format_dec(np.radians(-(10 + 59 / 60 + 59.999999999 / 3600))) == "-11:00:00.00000"
     assert format_dec(np.radians(-0.5 / 3600), 10.0) == "-00:00:00.500"
+    # A diverged fit's component has no sky position: reported, not a crash (V589A, J1346-6024).
+    assert (format_ra(float("nan"), 0.1, dec), format_dec(float("nan"), 0.1)) == ("nan", "nan")
 

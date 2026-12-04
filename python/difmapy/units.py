@@ -241,6 +241,8 @@ def format_ra(ra_rad, err_mas=None, dec_rad=0.0) -> str:
         format_ra(0.5235987755982988)                 -> "02:00:00.000000"
         format_ra(0.5235987755982988, 0.05, 0.6981)  -> "02:00:00.0000000"
     """
+    if not math.isfinite(float(ra_rad)):
+        return "nan"
     hours = (math.degrees(float(ra_rad)) / 15.0) % 24.0
     err = None
     if err_mas is not None and math.isfinite(err_mas):
@@ -256,6 +258,8 @@ def format_dec(dec_rad, err_mas=None) -> str:
         format_dec(0.6981317007977318)         -> "+40:00:00.00000"
         format_dec(-0.0123, 0.5)               -> "-00:42:17.05712"
     """
+    if not math.isfinite(float(dec_rad)):
+        return "nan"
     deg = math.degrees(float(dec_rad))
     err = float(err_mas) / 1000.0 if err_mas is not None and math.isfinite(err_mas) else None
     d, m, sec = _sexagesimal(abs(deg), 1, err, default_places=5)

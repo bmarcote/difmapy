@@ -1,6 +1,7 @@
 """Bayesian station amplitude calibration (`gscale(bayes=True)`)."""
 
 import json
+import math
 import os
 import re
 
@@ -349,6 +350,8 @@ def test_a_stuck_fit_with_more_components_falls_back_on_the_simpler_one():
     from difmapy.bayescal import _nested_fallback
 
     def run(model, exclude, chisq, value, ok=True):
+        if not ok:      # what _one_run returns for a fit that raised: no statistics, no parameter count
+            return {"model": model, "exclude": exclude, "ok": False, "error": "RuntimeError: diverged"}
         return {"model": model, "exclude": exclude, "ok": ok, "chisq": chisq, "chisq_before": 2 * chisq,
                 "ndata": 100, "nparam": 4, "logg": np.full((1, 2), value)}
 
@@ -361,6 +364,39 @@ def test_a_stuck_fit_with_more_components_falls_back_on_the_simpler_one():
     by = {(r["model"], r["exclude"]): r for r in results}
     assert by[("gauss2", "T6")]["chisq"] == 9.7 and by[("gauss2", "T6")]["logg"][0, 0] == -0.2
     assert by[("gauss3", "T6")]["ok"] and by[("gauss3", "T6")]["fallback"] == "gauss1"
+    assert by[("gauss3", "T6")]["nparam"] == 12 and "error" not in by[("gauss3", "T6")]   # charged for 3 Gaussians
     assert by[("gauss3", None)]["logg"][0, 0] == 0.1 and by[("gauss3", None)]["nparam"] == 4
     assert by[("gauss2", None)]["chisq"] == 8.9 and "fallback" not in by[("gauss2", None)]   # better: its own
     assert "fallback" not in by[("point1", "T6")]                 # another kind: not nested in the Gaussians
+
+
+def test_a_failed_full_array_fit_falls_back_and_the_posterior_still_counts_its_parameters():
+    """V589A, 1057-797: gauss2 and gauss3 on the full array diverged; their fallback on gauss1 had no parameter
+    count and the posterior raised KeyError('nparam'), failing the whole self-calibration of the epoch."""
+    from difmapy.bayescal import _model_posterior, _nested_fallback
+
+    ok = {"ok": True, "chisq": 100.0, "chisq_before": 200.0, "ndata": 1000, "nparam": 4, "logg": np.zeros((1, 2))}
+    results = [{"model": "current", "exclude": None, **ok}, {"model": "gauss1", "exclude": None, **ok},
+               {"model": "gauss2", "exclude": None, "ok": False, "error": "RuntimeError: the model came out empty"},
+               {"model": "gauss3", "exclude": None, "ok": False, "error": "ValueError: NaN"}]
+    specs = [ModelSpec.parse(m) for m in ("current", "gauss1", "gauss2", "gauss3")]
+    _nested_fallback(results, specs)
+    full = {r["model"]: r for r in results}
+    assert [full[m]["nparam"] for m in ("gauss2", "gauss3")] == [8, 12]
+    prob = _model_posterior(full, ["current", "gauss1", "gauss2", "gauss3"])[0]
+    assert prob[0] == prob[1] > prob[2] > prob[3]      # same fit, more parameters: less probable
+
+
+def test_a_component_beyond_the_sky_fails_the_run_instead_of_crashing_the_report(uvfits_file):
+    """A fit that diverges puts a component where no sky position exists: modelfit reports it (NaN position), the
+    Bayesian run counts it as failed."""
+    from difmapy.bayescal import _off_sky
+
+    o = _load(uvfits_file)
+    o.addcmp(1.0, 0.0, 0.0)
+    assert not _off_sky(o)
+    o.addcmp(0.1, 3e8, 3e8)                     # 1.5 rad east and north: off the celestial sphere
+    assert _off_sky(o)
+    assert all(math.isnan(v) for v in o._sky_position(3e8, 3e8))
+    report = o._position_report(3e8, 3e8, 0.1, 0.1)
+    assert (report["ra"], report["dec"]) == ("nan", "nan") and math.isnan(report["dec_deg"])

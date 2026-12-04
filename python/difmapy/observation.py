@@ -1419,7 +1419,10 @@ class Observation:
         m = (float(y_mas) - north) * MAS
         ra0, dec0 = float(self._core.ra), float(self._core.dec)
         n = np.sqrt(max(0.0, 1.0 - l * l - m * m))
-        dec = np.arcsin(m * np.cos(dec0) + n * np.sin(dec0))
+        with np.errstate(invalid="ignore"):   # beyond the celestial sphere (a diverged fit): no position, NaN
+            dec = np.arcsin(m * np.cos(dec0) + n * np.sin(dec0))
+        if not np.isfinite(dec):
+            return float("nan"), float("nan")
         ra = ra0 + np.arctan2(l, n * np.cos(dec0) - m * np.sin(dec0))
         return float(ra % (2.0 * np.pi)), float(dec)
 

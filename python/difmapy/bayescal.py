@@ -112,6 +112,11 @@ class ModelSpec:
             return 3 * len(pos)
         return sum(_nfree(c["freepar"]) for c in model)
 
+    def nominal_nparam(self) -> int:
+        """Free parameters :func:`_build_model` gives the model: flux, position and size of each Gaussian, flux and
+        position of each point (0 for CLEAN and the current model, which only :meth:`nparam` can count)."""
+        return {"gauss": 4, "point": 3}.get(self.kind, 0) * self.n
+
 
 def _build_model(o, spec, nloop, solint, clean_gain):
     """Build `spec` on `o`, phase self-calibrating after each round."""
@@ -136,7 +141,15 @@ def _build_model(o, spec, nloop, solint, clean_gain):
             o.modelfit(verbose=False)
         if not o.model or not np.isfinite(o.model_flux) or o.model_flux <= 0:
             raise RuntimeError("the model came out empty")
+        if _off_sky(o):
+            raise RuntimeError("a model component left the sky (the fit diverged)")
         o.selfcal(phase=True, solint=solint, verbose=False, mapstats=False)
+
+
+def _off_sky(o) -> bool:
+    """Whether a component of `o`'s model sits where no sky position exists: a fit that diverged (V589A, 1057-797:
+    gauss2 and gauss3 flew off beyond the celestial sphere)."""
+    return any(not all(math.isfinite(v) for v in o._sky_position(c["x"], c["y"])) for c in o.model)
 
 
 def _antenna_chisq(o):
@@ -316,6 +329,9 @@ def _nested_fallback(results, specs) -> dict:
                 continue
             run.update({k: best[k] for k in _RUN_RESULTS if k in best})
             run.update(ok=True, fallback=best.get("fallback", best["model"]))
+            # A run that failed has no parameter count of its own: it is charged for the components it was to fit
+            # (V589A, 1057-797: gauss2 and gauss3 on the full array diverged; the posterior needs their count).
+            run.setdefault("nparam", spec.nominal_nparam())
             run.pop("error", None)
             replaced[(name, exclude)] = run["fallback"]
     return replaced
