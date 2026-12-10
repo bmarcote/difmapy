@@ -1738,7 +1738,7 @@ class Observation:
         models : sequence of str, default ("gauss1", "gauss2", "gauss3")
             With `bayes`: the source-model families to compare: ``"gaussN"``/``"pointN"`` (N circular Gaussians or point sources, seeded at the residual peak and fitted with `modelfit`), ``"clean"`` (``"clean500"`` for 500 iterations a round) and ``"current"`` (the model in the observation now, refitted where it has free parameters; being built from all stations, its leave-one-out estimates are not independent). CLEAN is not in the default: the comparison often favoured it where it should not have.
         prior_sigma : float, default 0.10
-            With `bayes`: the fractional accuracy of the a-priori amplitude calibration - the width of the log-amplitude errors of a station *as calibrated*, which are left alone.
+            With `bayes`: the fractional accuracy of the a-priori amplitude calibration - the width of the log-amplitude errors of a station *as calibrated*. Such an error is corrected as far as it is measured better than this, so one measured to a fraction of it is applied almost in full and one buried in its uncertainty is left alone.
         outlier_sigma : float, default 1.0
             With `bayes`: the width of the log-amplitude errors of a station that is *off* (1.0: a factor of a few), which are corrected almost in full.
         jackknife : bool, default True
@@ -1810,9 +1810,13 @@ class Observation:
             mapstats = self._invert_result is not None
         fit_before = self.moddif()
         map_before = self.imstat() if mapstats else None
-        # An antenna with no prior solution starts from unity, so that
-        # the first gscale reports its own corrections rather than NaN.
-        before, _ = self._gain_amps(fill=1.0)
+        # Where this call starts from: the table's own amplitudes. An entry
+        # no correction has touched holds unity, so the first gscale
+        # reports its own corrections; one written by `set_gains` holds
+        # that amplitude without being marked solved, and must not read as
+        # unity, or this call would report the table's total as its own.
+        amp, _, _ = self._core.gains()
+        before = np.asarray(amp, dtype=np.float64).reshape(self._gain_shape())
         self._forget_solution_flags()
         res = dict(
             self._core.selfcal(

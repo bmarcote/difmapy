@@ -35,13 +35,18 @@ r.factors                                   # [IF, station] corrections applied
     corrections are averaged over models by their posterior
     probabilities.
 
-3.  **Shrink to the prior.** Each log-amplitude correction is combined
-    with a Gaussian prior centred on "no correction", of width
-    `prior_sigma` (default 10%, the a-priori amplitude calibration
-    accuracy). The Bayes factor between "a correction is needed" and
-    "it is not" gives `P(needed)`, and what is applied is the posterior
-    average over both - so corrections the data do not demand are left
-    out, and those they do demand are applied in full.
+3.  **Shrink to the prior.** Each station is either *as calibrated* -
+    its error drawn from a Gaussian of width `prior_sigma` (default 10%,
+    the a-priori amplitude calibration accuracy) - or *off*, drawn from
+    a much wider one (`outlier_sigma`). The Bayes factor between the two
+    gives `P(needed)`. Each hypothesis shrinks the estimate by its own
+    prior, and what is applied is the posterior average over both. An
+    offset measured to much better than `prior_sigma` is therefore
+    applied almost in full whichever hypothesis wins (as calibrated
+    means small, not zero): a station that needs x1.20, measured to 2%,
+    gets x1.19. One no better measured than `prior_sigma` is shrunk
+    towards no correction unless the data say the station is off, and
+    one clearly off is applied in full.
 
 !!! note "It is an approximation"
 
@@ -119,7 +124,8 @@ With `prefix`:
     explicitly if you want it weighed too.
 
 `prior_sigma`
-:   How well you trust the a-priori amplitude calibration.
+:   How well you trust the a-priori amplitude calibration. An offset
+    within it is corrected as far as it is measured better than it.
 
 `timeavg`
 :   Average the working copy first; the corrections are constant, so
@@ -146,9 +152,10 @@ The Bayesian `gscale` solves what the plain one solves, with error bars, so it s
   run keeps that change; follow it with `selfcal(amp=True, phase=False, solint="scan")` on a well-modelled
   calibrator, and keep the Bayesian level by normalising those solutions to their median over time before
   exporting them (`savecaltable(..., solutions=...)`).
-- **Small offsets, on purpose.** An offset within `prior_sigma` is left alone: the data cannot tell it from the
-  calibration's own scatter. With `per_if=True` alone a subband 10% low is not corrected either; `if_sigma`
-  levels it when it is well measured.
+- **Small, poorly measured offsets.** An offset within `prior_sigma` whose uncertainty is as large as
+  `prior_sigma` is mostly left alone: the data cannot tell it from the calibration's own scatter. A well measured
+  one is corrected. The uncertainty is only as honest as the leave-one-out, jackknife and model spreads make it, so
+  an error of the source model that every run shares is corrected as if it were the station's.
 - **Weak stations per IF.** With `per_if=True`, a station with little signal gets one noisy estimate per IF, and
   the table carries that noise to every source it is applied to. Give an `if_sigma` (or, when the subbands are
   already level, use `per_if=False`).

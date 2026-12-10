@@ -42,19 +42,21 @@ def test_recovers_injected_station_gains(corrupted_uvfits_file):
                                _expected(gerr), rtol=1e-3)
     # ...the leave-one-out estimates agree with it on a point source...
     np.testing.assert_allclose(r.mean, r.naive, atol=2e-3)
-    # ...what is applied is the estimate under "off" (the wide prior,
-    # outlier_sigma = 1, barely shrinks it) times P(off)...
-    tau1 = 1.0 ** 2
+    # ...what is applied is the average of the two posteriors: "as
+    # calibrated" shrinks the estimate by its 10% prior, "off" (the wide
+    # prior, outlier_sigma = 1) barely...
+    tau0, tau1, v = 0.1 ** 2, 1.0 ** 2, r.sigma ** 2
     np.testing.assert_allclose(
         r.applied_log,
-        r.p_correction * r.mean * tau1 / (tau1 + r.sigma ** 2), rtol=1e-9)
+        (1 - r.p_correction) * r.mean * tau0 / (tau0 + v) + r.p_correction * r.mean * tau1 / (tau1 + v), rtol=1e-9)
     assert (r.sigma < 0.02).all()
-    # ...and only a station clearly beyond the 10% a-priori accuracy is
-    # off: AN1 (x1.40 against the median AN4) is corrected, AN2 (x0.95)
-    # and AN4 itself are left alone.
+    # ...only a station clearly beyond the 10% a-priori accuracy is off
+    # (AN1, x1.40 against the median AN4), but every offset measured this
+    # well is corrected, within the a-priori accuracy too: AN2's x0.95 and
+    # AN3's x1.17 are not left in the data.
     p = np.median(r.p_correction, axis=0)
     assert p[1] > 0.95 and p[2] < 0.25 and p[4] < 0.25
-    np.testing.assert_allclose(np.median(r.factors, axis=0)[[1, 2, 4]], [1.40, 1.0, 1.0], atol=0.02)
+    np.testing.assert_allclose(np.median(r.factors, axis=0), _expected(gerr), rtol=0.01)
     assert r.applied
     # ...and the corrections really are in the data now.
     gains = o.station_gains()
@@ -153,6 +155,22 @@ def test_model_sigma_leaves_an_unconstrained_station_alone(one_station_far_off):
     with pytest.raises(ValueError):
         one_station_far_off.gscale(bayes=True, models=("point1",), quiet=False, verbose=False, plot=False, apply=False,
                                          model_sigma={"AN0": [2.0, 2.0, 2.0]})
+
+
+def test_an_offset_within_the_a_priori_accuracy_is_corrected_as_far_as_it_is_measured(corrupted_uvfits_file):
+    """AN3's x1.17 is within reach of the 10% a-priori accuracy, so the data
+    hardly say it is off; measured to 1-2% it is still corrected almost in
+    full. Buried in a 30% model uncertainty, the same offset is noise to
+    the prior and is left alone."""
+    path, gerr = corrupted_uvfits_file
+    o = _load(path)
+    sharp = o.gscale(bayes=True, models=("point1",), quiet=False, verbose=False, plot=False, apply=False)
+    blurred = o.gscale(bayes=True, models=("point1",), quiet=False, verbose=False, plot=False, apply=False,
+                       model_sigma={"AN3": 0.3})
+    assert (sharp.p_correction[:, 3] < 0.5).all() and (blurred.p_correction[:, 3] < 0.5).all()
+    np.testing.assert_allclose(sharp.factors[:, 3], _expected(gerr)[3], rtol=0.01)
+    assert (blurred.factors[:, 3] < 1.05).all()
+    assert any(f.startswith("AN3: within its a-priori accuracy") for f in sharp.findings())
 
 
 def test_one_correction_for_all_ifs_averages_them(per_if_errors):

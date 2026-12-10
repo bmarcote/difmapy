@@ -4,7 +4,7 @@
 
 1. **Leave one station out.** For every station `a` (and once with the full array) the source model is rebuilt with `a` ignored, phase self-calibrating as it goes. `a` is then brought back, phase self-calibrated against that fixed model, and the whole array `gscale`d. The correction this gives `a` comes from a model it had no say in. The runs that leave out the *other* stations give a jackknife spread for it; and where leaving `a` out moves its own estimate, that shift is counted as systematic uncertainty too, since it can mean either that the full-array model had absorbed the station's error or that the station's baselines reach spatial frequencies no other station constrains.
 2. **Compare source models.** The same is done for several model families - one to a few Gaussians or point sources fitted with `modelfit` (the default: one to three Gaussians), or CLEAN - and the full-array runs are weighed against each other by the Bayesian information criterion, ``BIC = chisq / s^2 + k ln(n)``, with `k` the model's parameter count and `s^2` the reduced chi-squared of the best of them (the data weights of VLBI are rarely on an absolute scale, and this is the usual way of not trusting them for it). ``exp(-BIC/2)``, normalised, is each model's posterior probability, and the corrections are averaged over models with those weights.
-3. **Correct only what is off.** Each station and IF is either *as calibrated* - its true log-amplitude error drawn from a Gaussian of width `prior_sigma`, the a-priori calibration accuracy (~10% for the EVN) - or *off* - drawn from a much wider one, `outlier_sigma` (a factor of a few: a wrong SEFD, a dead receptor averaged in, a pointing problem). The Bayes factor between the two gives the probability that it is off. An error within the a-priori accuracy is left alone, since the data cannot tell it from the calibration's own scatter and correcting it would only move the good stations; one clearly beyond it gets its estimate almost in full, since the wide prior hardly shrinks it. The correction applied is the posterior average over both: zero if as calibrated, the posterior mean if off. With ``per_if`` and an `if_sigma`, the test is made once per station on its IF-combined estimate, and the subbands are levelled around the result: each IF's departure from the station's estimate is added, shrunk by a Gaussian prior of width `if_sigma` (in full when measured well, not at all when in the noise).
+3. **Correct as far as the data measure.** Each station and IF is either *as calibrated* - its true log-amplitude error drawn from a Gaussian of width `prior_sigma`, the a-priori calibration accuracy (~10% for the EVN) - or *off* - drawn from a much wider one, `outlier_sigma` (a factor of a few: a wrong SEFD, a dead receptor averaged in, a pointing problem). The Bayes factor between the two gives the probability that it is off. The correction applied is the posterior average over both, each hypothesis shrinking the estimate by its own prior: as calibrated, by ``prior_sigma^2 / (prior_sigma^2 + sigma^2)``, with `sigma` the estimate's uncertainty; off, hardly at all. An offset measured to much better than the a-priori accuracy is therefore corrected almost in full whichever hypothesis wins (as calibrated means small, not zero): a station that needs x1.20, measured to 2%, gets x1.19. One within the a-priori accuracy and no better measured than it is mostly left alone, since the data cannot tell it from the calibration's own scatter and correcting it would only move the good stations by their noise; one clearly beyond it gets its estimate almost in full. With ``per_if`` and an `if_sigma`, the test is made once per station on its IF-combined estimate, and the subbands are levelled around the result: each IF's departure from the station's estimate is added, shrunk by a Gaussian prior of width `if_sigma` (in full when measured well, not at all when in the noise).
 4. **Keep the flux scale with the median station.** `gscale` keeps the data's flux scale by setting the mean gain amplitude of every IF to one (difmap's ``norm_cors``), so one station far off its a-priori calibration drags every other station of its IFs with it - and leaving it out of the model cannot show it, since it is still in the normalisation. Each run therefore solves with a floating scale and then sets the correction of the median station of every IF to one (``norm="mean"`` restores difmap's behaviour); the findings name a station that would have dragged the mean.
 
 The likelihoods are Gaussian throughout (in log amplitude for the gains), which is what makes each step closed-form and the whole thing cheap enough to run on every station: every run is independent, works on its own copy of the observation, and the heavy lifting (imaging, CLEAN, model fitting, self-calibration) releases the GIL, so the runs go in parallel threads.
@@ -388,7 +388,7 @@ class BayesGainResult:
     post_mean: np.ndarray         # if the station is off (the wide prior)
     post_sigma: np.ndarray
     log10_bf: np.ndarray          # log10 Bayes factor, needed : not needed
-    p_correction: np.ndarray      # posterior probability it is off, so corrected
+    p_correction: np.ndarray      # posterior probability it is off
     applied_log: np.ndarray       # the log corrections applied
     applied_sigma: np.ndarray
     influence: np.ndarray         # [nant(excluded), nif, nant] shift, best model
@@ -536,6 +536,19 @@ class BayesGainResult:
                         f" +- {100 * d['sigma']:.1f}% (P = "
                         f"{d['p_correction']:.3f})" for d in sel)
                     out.append(f"{name}: a correction is {how} in {ifs}")
+            # Within the a-priori accuracy, yet measured well enough to be corrected.
+            sel = [d for d in ok if d["p_correction"] < 0.75 and abs(math.log(d["correction"])) >= 0.05]
+            if sel:
+                if shared:
+                    d = sel[0]
+                    out.append(
+                        f"{name}: within its a-priori accuracy (P = {d['p_correction']:.3f}) but measured well "
+                        f"enough to be corrected; applied x{d['correction']:.3f} +- {100 * d['sigma']:.1f}% in every IF")
+                else:
+                    ifs = ", ".join(
+                        f"{self._if_label(d['if'] - 1)} x{d['correction']:.3f} +- {100 * d['sigma']:.1f}% "
+                        f"(P = {d['p_correction']:.3f})" for d in sel)
+                    out.append(f"{name}: within its a-priori accuracy but measured well enough to be corrected in {ifs}")
             shift, sig = row["loo_shift"], row["sigma"]
             if np.isfinite(shift) and abs(math.log(shift)) > max(3 * sig, 0.02):
                 out.append(
@@ -607,7 +620,8 @@ class BayesGainResult:
             "",
             "Station corrections (factors multiply the data; +- 1 sigma; "
             "* off its calibration, P >= 0.95; ? probably, P >= 0.75;",
-            f"a-priori accuracy {100 * self.settings['prior_sigma']:.0f}%, left alone within it"
+            f"a-priori accuracy {100 * self.settings['prior_sigma']:.0f}%: an offset within it is corrected as far as it is "
+            "measured better than that"
             + (f"; the subbands follow their own estimates around the station's level, shrunk with a "
                f"{100 * self.settings['if_sigma']:.0f}% prior" if self.settings.get("if_sigma") else "")
             + (f"; held, and holding the flux scale: {', '.join(self.settings['fixed'])}"
@@ -839,7 +853,7 @@ def _run(obs, models=DEFAULT_MODELS, prior_sigma=0.10, outlier_sigma=1.0, jackkn
     models : sequence of str
         Source-model families to compare: ``"clean"`` (``"clean500"`` for 500 iterations a round), ``"gaussN"``/``"pointN"`` (N circular Gaussians / point sources, seeded at the residual peak and fitted with `modelfit`), and ``"current"`` (the model in the observation now, refitted where it has free parameters; being built from all stations, its leave-one-out estimates are not independent).
     prior_sigma : float
-        The fractional accuracy of the a-priori amplitude calibration: width of the log-amplitude errors of a station *as calibrated*, which are left alone.
+        The fractional accuracy of the a-priori amplitude calibration: width of the log-amplitude errors of a station *as calibrated*. Such an error is corrected as far as it is measured better than this (shrunk by ``prior_sigma^2 / (prior_sigma^2 + sigma^2)``), so one measured to a fraction of it is applied almost in full and one buried in its uncertainty is left alone.
     outlier_sigma : float
         Width of the log-amplitude errors of a station that is *off* (1.0: a factor of a few), which are corrected almost in full.
     jackknife : bool
@@ -1003,19 +1017,26 @@ def _run(obs, models=DEFAULT_MODELS, prior_sigma=0.10, outlier_sigma=1.0, jackkn
     if not per_if or subbands:
         mean, var = _combine_ifs(mean, var)
 
-    # The two hypotheses: as calibrated (errors within the a-priori
-    # accuracy, left alone) or off (a wide prior, corrected).
+    # The two hypotheses: as calibrated (an error drawn from the a-priori
+    # accuracy) or off (a wide prior). Each shrinks the estimate by its own
+    # prior, and the correction is the average of the two posteriors. An
+    # error measured to much better than the a-priori accuracy is applied
+    # whichever it is; one buried in its uncertainty is shrunk to nothing
+    # unless the data say the station is off.
     tau0 = float(prior_sigma) ** 2
     tau1 = float(outlier_sigma) ** 2
     with np.errstate(invalid="ignore", over="ignore", divide="ignore"):
+        cal_mean = mean * tau0 / (tau0 + var)
+        cal_var = tau0 * var / (tau0 + var)
         post_mean = mean * tau1 / (tau1 + var)
         post_var = tau1 * var / (tau1 + var)
         # ln BF = ln N(mean; 0, var + tau1) - ln N(mean; 0, var + tau0)
         ln_bf = 0.5 * np.log((var + tau0) / (var + tau1)) \
             + 0.5 * mean ** 2 * (1.0 / (var + tau0) - 1.0 / (var + tau1))
         p1 = 0.5 * (1.0 + np.tanh(0.5 * ln_bf))   # logistic, overflow-free
-        applied = p1 * post_mean
-        applied_var = p1 * (post_var + post_mean ** 2) - applied ** 2
+        applied = (1.0 - p1) * cal_mean + p1 * post_mean
+        applied_var = ((1.0 - p1) * (cal_var + cal_mean ** 2)
+                       + p1 * (post_var + post_mean ** 2) - applied ** 2)
     if subbands:
         # The station's level is decided; its subbands follow their own estimates around it.
         off, off_var = _if_offsets(if_mean, if_var, mean, float(if_sigma))

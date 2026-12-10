@@ -667,9 +667,15 @@ traced every residual amplitude problem of the calibrated calibrators to its cau
   across 8 IFs; carried to every field, that is up to 18% subband steps. When the subbands are levelled
   upstream at high SNR (vlbipy's scalar bandpass), call it with `per_if=False` (vlbipy's default since this
   date, `[selfcal].bayes_per_if`).
-- **The Bayesian shrinkage leaves 10-15% deficits alone by design** (`prior_sigma = 0.1`): a subband or station
-  that low is "as calibrated" for the model, which is why a low lowest subband was never corrected by it. That is
-  the scalar bandpass's job, not gscale's.
+- **"As calibrated" means small, not zero.** The Bayesian `gscale` once applied nothing under the "as calibrated"
+  hypothesis, only P(off) x the estimate: with `prior_sigma = 0.1` and `outlier_sigma = 1` the "off" hypothesis
+  only wins past x1.24 even for a perfect measurement, so a 15-25% offset measured to 1-2% kept 10-13% of its error
+  (a GG087A injection: DA, KN, PI 14-23% off, applied x1.02-1.08). Each hypothesis now shrinks the estimate by its
+  own prior, so a well-measured offset is corrected whichever wins and a noisy one within `prior_sigma` is still
+  left alone. Do not go back to a zero correction under "as calibrated".
+- **`set_gains` does not mark entries solved.** `gscale` measures what it did as after/before, so `before` must be
+  the table's own amplitudes; reading unsolved entries as unity made a gscale after `set_gains` report (and the
+  Bayesian one multiply on) the table's total again.
 - **`selfcal(amp=True)` with the default `float_scale=False` breaks on one far-off station.** The scale is held
   by the *mean* gain of each IF (`norm_cors`), the same flaw the Bayesian `gscale` works around (median norm) for the plain one: on EB104G
   T6 asked for x2.8 (up to x12.7) and pulled every other station to x0.65-0.8 - the weighted chi-squared went up

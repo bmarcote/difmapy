@@ -72,3 +72,36 @@ def test_an_edit_of_a_solved_entry_counts_as_solved_since(corrupted_uvfits_file)
     o.set_gains(mark["amp"] * 2.0)
     sol = from_gain_table(o, since=mark)
     assert np.array_equal(sol.used, mark["used"])
+
+
+def test_gscale_after_set_gains_reports_its_own_corrections(corrupted_uvfits_file):
+    """`set_gains` writes amplitudes without marking them solved; a gscale after it still starts from them, so it
+    reports (and the Bayesian one applies) only what is left to correct, not the table's total again."""
+    from conftest import FLUX, X0_MAS, Y0_MAS
+    path, _ = corrupted_uvfits_file
+
+    def fresh():
+        o = difmapy.load(path)
+        o.select("I")
+        o.addcmp(FLUX, X0_MAS, Y0_MAS)
+        return o
+
+    plain = fresh().gscale(quiet=False, verbose=False)["gains"]
+    o = fresh()
+    amp = o.gain_snapshot()["amp"]
+    amp[:, :, 1] *= 2.0
+    o.set_gains(amp)
+    after = o.gscale(quiet=False, verbose=False)["gains"]
+    name = list(o.antennas)[1]
+    assert after[name] == pytest.approx(plain[name] / 2.0, rel=0.01)
+    # The Bayesian one leaves the stations where it would have put them without the edit, against each other (the
+    # edit changes which station is the median, so the scale of the whole array may move).
+    unedited = fresh().gscale(bayes=True, models=("point1",), quiet=False, verbose=False, plot=False, apply=False)
+    o = fresh()
+    o.set_gains(amp)
+    r = o.gscale(bayes=True, models=("point1",), quiet=False, verbose=False, plot=False)
+    np.testing.assert_allclose(r.mean[:, 1] - r.mean[:, 0], unedited.mean[:, 1] - unedited.mean[:, 0] - np.log(2.0),
+                               atol=0.01)
+    gains, first = o.station_gains(), list(o.antennas)[0]
+    assert gains[name] / gains[first] == pytest.approx(
+        np.median(unedited.factors[:, 1] / unedited.factors[:, 0]), rel=0.02)
