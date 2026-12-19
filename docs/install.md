@@ -55,6 +55,9 @@ python -c "import difmapy; print(difmapy.__version__)"
   [Plots](guide/plots.md#notebooks-and-pipelines).
 - **casatools** to read and write Measurement Sets and CASA calibration
   tables. UVFITS needs nothing extra.
+  Where [vlbipy](https://github.com/bmarcote/vlbipy) is installed they can also be read and written without CASA, two to three
+  times faster: `from difmapy.io import tables; from vlbipy.casacore_format import compat; tables.use(compat.NativeTools())`.
+  It is what is used when casatools is missing.
 - **matplotlib** (the `plot` extra) for the figure of the Bayesian `gscale`.
 
 Building redistributable wheels and publishing are described in

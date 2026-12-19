@@ -174,13 +174,7 @@ def save_caltable(obs, path, ms=None, spw_ids=None, flag_uncalibrated=False,
     solutions : difmapy.io.solutions.GainSolutions | None
         Write these instead of the observation's gain table (for instance the constant gains of the Bayesian `gscale`).
     """
-    try:
-        import casatools
-    except ImportError as exc:  # pragma: no cover
-        raise ImportError(
-            "writing CASA calibration tables requires casatools"
-        ) from exc
-
+    from difmapy.io import tables
     from difmapy.io.solutions import from_gain_table
 
     core = obs._core
@@ -205,7 +199,7 @@ def save_caltable(obs, path, ms=None, spw_ids=None, flag_uncalibrated=False,
     spw_ids = [int(s) for s in spw_ids]
     if len(spw_ids) != nif:
         raise ValueError(f"spw_ids has {len(spw_ids)} entries for {nif} IFs")
-    tb = casatools.table()
+    tb = tables.get("writing CASA calibration tables").table()
     ant_ids = _antenna_index_by_name(tb, ms_path, core.antenna_names)
     field_id = _field_index_by_name(tb, ms_path, core.source_name,
                                     int((origin or {}).get("field_id", 0)))

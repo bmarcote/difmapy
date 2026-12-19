@@ -1,4 +1,4 @@
-"""Measurement Set reader (via casatools).
+"""Measurement Set reader and writer (the tables come from `difmapy.io.tables`).
 
 Loads a single-field MS into the in-memory core observation. All spectral windows become IFs (each may have a different number of channels); rows of the same (time, array, baseline) are merged into a single visibility row covering all IFs, as difmap does for UVFITS.
 """
@@ -6,10 +6,12 @@ Loads a single-field MS into the in-memory core observation. All spectral window
 from __future__ import annotations
 
 import os
+from concurrent.futures import ThreadPoolExecutor
 
 import numpy as np
 
 from difmapy._core import CoreObservation
+from difmapy.io import tables
 
 __all__ = ["load_ms", "save_flags", "save_ms"]
 
@@ -37,14 +39,8 @@ def load_ms(path, field=None, data_column="DATA", wtscale=1.0):
     wtscale : float
         Optional scale factor applied to the weights.
     """
-    try:
-        import casatools
-    except ImportError as exc:  # pragma: no cover
-        raise ImportError(
-            "reading Measurement Sets requires casatools: pip install casatools"
-        ) from exc
-
-    tb = casatools.table()
+    tools = tables.get("reading Measurement Sets")
+    tb = tools.table()
 
     # ---- subtables ----
     tb.open(f"{path}/FIELD", nomodify=True)
@@ -107,7 +103,7 @@ def load_ms(path, field=None, data_column="DATA", wtscale=1.0):
     a2 = sel.getcol("ANTENNA2").astype(int)
     arr = sel.getcol("ARRAY_ID").astype(int)
     ddid = sel.getcol("DATA_DESC_ID").astype(int)
-    uvw_m = np.asarray(sel.getcol("UVW")).T  # [n, 3] metres
+    uvw_m = tables.rows_first(sel, "UVW")  # [n, 3] metres
     exposure = sel.getcol("EXPOSURE").astype(np.float32)
     flag_row = sel.getcol("FLAG_ROW").astype(bool)
     sel.close()
@@ -135,40 +131,34 @@ def load_ms(path, field=None, data_column="DATA", wtscale=1.0):
     nif = len(if_nchan)
 
     # ---- merge rows of the same (time, array, baseline) ----
-    key = np.rec.fromarrays([time, arr, a1, a2], names="t,s,a,b")
-    ukey, row_of = np.unique(key, return_inverse=True)
-    nrow = len(ukey)
-    order = np.argsort(ukey, order=("t", "s", "a", "b"), kind="stable")
-    rank = np.empty(nrow, dtype=int)
-    rank[order] = np.arange(nrow)
-    row_of = rank[row_of]
-    ukey = ukey[order]
+    order = np.lexsort((a2, a1, arr, time))
+    new = np.ones(nsel, dtype=bool)
+    new[1:] = np.any([np.diff(k[order]) != 0 for k in (time, arr, a1, a2)], axis=0)
+    row_of = np.empty(nsel, dtype=int)
+    row_of[order] = np.cumsum(new) - 1
+    first = order[new]  # an MS row of each merged row
+    nrow = len(first)
 
-    ref_mjd = float(np.floor(ukey.t.min() / 86400.0))
-    tsec = ukey.t - ref_mjd * 86400.0
+    ref_mjd = float(np.floor(time.min() / 86400.0))
+    tsec = time[first] - ref_mjd * 86400.0
 
     # Antenna entries per (array, antenna-in-table).
     arrays = np.unique(arr)
     nant_tab = len(ant_names_tab)
     ant_names, ant_xyz, ant_sub = [], [], []
-    index_of = {}
-    for isub, a in enumerate(arrays):
+    for isub in range(len(arrays)):
         for k in range(nant_tab):
-            index_of[(int(a), k)] = len(ant_names)
             ant_names.append(ant_names_tab[k])
             ant_xyz.append(ant_pos[k])
             ant_sub.append(isub)
 
-    ant1 = np.zeros(nrow, dtype=np.uint32)
-    ant2 = np.zeros(nrow, dtype=np.uint32)
-    uvw = np.zeros((nrow, 3), dtype=np.float64)
-    inttime = np.zeros(nrow, dtype=np.float32)
-    for k in range(nsel):
-        r = row_of[k]
-        ant1[r] = index_of[(int(arr[k]), int(a1[k]))]
-        ant2[r] = index_of[(int(arr[k]), int(a2[k]))]
-        uvw[r] = uvw_m[k] / C
-        inttime[r] = exposure[k]
+    offset = np.searchsorted(arrays, arr) * nant_tab
+    ant1 = (offset + a1)[first].astype(np.uint32)
+    ant2 = (offset + a2)[first].astype(np.uint32)
+    # The last MS row of a merged row gives its UVW and exposure.
+    last = order[np.append(np.flatnonzero(new)[1:], nsel) - 1]
+    uvw = uvw_m[last].astype(np.float64) / C
+    inttime = exposure[last]
 
     vis = np.zeros((nrow, nctotal, npol), dtype=np.complex64)
     wt = np.zeros((nrow, nctotal, npol), dtype=np.float32)  # 0 = absent
@@ -178,44 +168,45 @@ def load_ms(path, field=None, data_column="DATA", wtscale=1.0):
     ms_row = np.full((nrow, nif), -1, dtype=np.int64)
 
     # ---- per-DDID bulk reads ----
-    for d in used_dd:
-        dsel = tb.query(f"{query} && DATA_DESC_ID=={int(d)}")
-        n_d = dsel.nrows()
-        if n_d == 0:
-            dsel.close()
-            continue
-        data = np.asarray(dsel.getcol(data_column))  # [ncorr, nchan, n]
-        flags = np.asarray(dsel.getcol("FLAG")).astype(bool)
-        if has_wtsp:
-            try:
-                w = np.asarray(dsel.getcol("WEIGHT_SPECTRUM"))
-            except RuntimeError:
-                w = None
-        else:
-            w = None
-        if w is None:
-            w0 = np.asarray(dsel.getcol("WEIGHT"))  # [ncorr, n]
-            w = np.broadcast_to(w0[:, np.newaxis, :], data.shape).copy()
-        # Row indexes of this DDID within the merged table.
+    def read(d):
+        """Fill in the IF of one DATA_DESC_ID (its channels of the cubes: no two of them overlap)."""
+        table = tools.table()
+        table.open(path, nomodify=True)
+        dsel = table.query(f"{query} && DATA_DESC_ID=={int(d)}")
         dmask = ddid == d
-        rows_d = row_of[dmask]
-        dsel.close()
-
-        data = np.transpose(data, (2, 1, 0))  # [n, nchan, ncorr]
-        flags = np.transpose(flags, (2, 1, 0))
-        w = np.abs(np.transpose(w, (2, 1, 0)).astype(np.float32))
-        if wtscale != 1.0:
-            w = w * np.float32(wtscale)
+        rows_d = row_of[dmask]  # indexes within the merged table
+        # A block of consecutive rows is assigned much faster than picked ones.
+        at = slice(rows_d[0], rows_d[0] + len(rows_d)) if (np.diff(rows_d) == 1).all() else rows_d
+        chans = slice(coff[int(d)], coff[int(d)] + if_nchan[int(np.nonzero(used_dd == d)[0][0])])
+        data = tables.rows_first(dsel, data_column)  # [n, nchan, ncorr]
+        shape = data.shape
+        vis[at, chans, :] = data
+        del data
         # The FLAG column is carried through as-is (FLAG_ROW folded in);
         # weights stay non-negative.
-        allflag = flags | flag_row[dmask][:, np.newaxis, np.newaxis]
-        c0 = coff[int(d)]
-        nch = data.shape[1]
-        vis[rows_d, c0 : c0 + nch, :] = data.astype(np.complex64)
-        wt[rows_d, c0 : c0 + nch, :] = w
-        flag[rows_d, c0 : c0 + nch, :] = allflag
+        flag[at, chans, :] = (tables.rows_first(dsel, "FLAG").astype(bool)
+                              | flag_row[dmask][:, np.newaxis, np.newaxis])
+        w = None
+        if has_wtsp:
+            try:
+                w = tables.rows_first(dsel, "WEIGHT_SPECTRUM")
+            except (RuntimeError, ValueError):  # cells never written
+                pass
+        if w is None:
+            w = np.broadcast_to(tables.rows_first(dsel, "WEIGHT")[:, np.newaxis, :], shape)
+        w = np.abs(w.astype(np.float32, copy=False))
+        wt[at, chans, :] = w if wtscale == 1.0 else w * np.float32(wtscale)
         ms_row[rows_d, int(np.nonzero(used_dd == d)[0][0])] = ms_rownr[dmask]
+        dsel.close()
+        table.close()
+
     tb.close()
+    if getattr(tools, "parallel_reads", False) and len(used_dd) > 1:
+        with ThreadPoolExecutor(min(len(used_dd), 8)) as pool:
+            list(pool.map(read, used_dd))
+    else:
+        for d in used_dd:
+            read(d)
 
     core = CoreObservation(
         source,
@@ -287,11 +278,6 @@ def save_flags(core, path=None, flag_row=True):
     flag_row : bool
         Also update FLAG_ROW (set when every correlation of a row is flagged), which many CASA tasks use as a fast path.
     """
-    try:
-        import casatools
-    except ImportError as exc:  # pragma: no cover
-        raise ImportError("writing MS flags requires casatools") from exc
-
     origin = getattr(core, "_ms_origin", None)
     averaged = origin is None
     if averaged:
@@ -314,7 +300,7 @@ def save_flags(core, path=None, flag_row=True):
     ms_row = origin["ms_row"]  # [nrow, nif]
     if_nchan = origin["if_nchan"]
 
-    tb = casatools.table()
+    tb = tables.get("writing MS flags").table()
     tb.open(target, nomodify=False)
     try:
         nwritten = _put_cube(
@@ -332,13 +318,11 @@ def _save_flags_averaged(core, origin, flag_row):
 
     An averaged sample stands for several samples of the MS, so its flag cannot simply be copied back. What can be said is: a flagged averaged sample means none of the samples behind it should be used, so they are all flagged; an unflagged one says nothing about each of them (some may have been flagged in the file, and were left out of the average), so they are left as they are. Flags are therefore only ever *added* to the MS from averaged data.
     """
-    import casatools
-
     flags = np.asarray(core.flags())           # [nrow_avg, nc_avg, npol]
     ms_row = origin["ms_row"]                  # [nrow_orig, nif]
     row_map = np.asarray(origin["row_map"])    # orig row -> averaged row
     chan_map = np.asarray(origin["chan_map"])  # orig channel -> averaged
-    tb = casatools.table()
+    tb = tables.get("writing MS flags").table()
     tb.open(origin["path"], nomodify=False)
     nwritten = 0
     try:
@@ -358,6 +342,20 @@ def _save_flags_averaged(core, origin, flag_row):
             # [n, nch, npol], False for channels left out of the average.
             add = np.zeros((len(src), nch, flags.shape[2]), dtype=bool)
             add[:, used, :] = flags[row_map[src]][:, cmap[used], :]
+            if hasattr(tb, "getrows"):
+                some = add.any(axis=(1, 2))
+                r, add = r[some], add[some]
+                if not r.size:
+                    continue
+                old = tb.getrows("FLAG", r).astype(bool)      # [n, nch, npol]
+                gained = (add & ~old).any(axis=(1, 2))
+                if gained.any():
+                    new = (old | add)[gained]
+                    tb.putrows("FLAG", r[gained], new)
+                    if flag_row:
+                        tb.putrows("FLAG_ROW", r[gained], new.all(axis=(1, 2)))
+                nwritten += int(gained.sum())
+                continue
             breaks = np.nonzero(np.diff(r) != 1)[0] + 1
             for cr, ca in zip(np.split(r, breaks), np.split(add, breaks)):
                 if not ca.any():
@@ -427,11 +425,6 @@ def save_averaged_ms(core, path, overwrite=False, flag_row=True,
     """
     import shutil
 
-    try:
-        import casatools
-    except ImportError as exc:  # pragma: no cover
-        raise ImportError("writing a Measurement Set requires casatools") from exc
-
     origin = getattr(core, "_cal_origin", None) or {}
     if origin.get("format") != "ms" or "dd_ids" not in origin:
         raise ValueError(
@@ -472,11 +465,33 @@ def save_averaged_ms(core, path, overwrite=False, flag_row=True,
         raise ValueError("there is no data to write")
 
     t_mjds = core.ref_mjd * 86400.0 + time[rows]
-    tb = casatools.table()
+    tb = tables.get("writing a Measurement Set").table()
     meta = _nearest_metadata(
         tb, src, origin.get("field_id", 0), t_mjds,
         ("SCAN_NUMBER", "OBSERVATION_ID", "STATE_ID", "PROCESSOR_ID",
          "FEED1", "FEED2"))
+
+    ant_ids = np.asarray(origin["ant_ids"], dtype=np.int32)
+    sub_of = np.asarray(core.antenna_subarrays, dtype=int)
+    array_ids = np.asarray(origin["array_ids"], dtype=np.int32)
+    dd_ids = np.asarray(origin["dd_ids"], dtype=np.int32)
+
+    values = {
+        "TIME": t_mjds, "TIME_CENTROID": t_mjds,
+        "INTERVAL": inttime[rows], "EXPOSURE": inttime[rows],
+        "UVW": np.stack([us[rows], vs[rows], ws[rows]], axis=1) * C,
+        "ANTENNA1": ant_ids[a1[rows]], "ANTENNA2": ant_ids[a2[rows]],
+        "ARRAY_ID": array_ids[sub_of[a1[rows]]],
+        "DATA_DESC_ID": dd_ids[cifs],
+        "FIELD_ID": np.full(n, int(origin.get("field_id", 0)), dtype=np.int32),
+        **meta,
+    }
+    stale = ("MODEL_DATA", "SIGMA_SPECTRUM")
+    if hasattr(tb, "new_like"):
+        _write_averaged(tb, src, path, values, stale, rows, cifs, coffs,
+                        raw, cal, flags, wt, flag_row)
+        _update_spectral_windows(tb, path, origin["spw_ids"], ifs)
+        return path
 
     # The structure, without rows - which also empties the subtables, so
     # those are then copied over in full.
@@ -502,34 +517,16 @@ def save_averaged_ms(core, path, overwrite=False, flag_row=True,
         finally:
             tb.close()
 
-    ant_ids = np.asarray(origin["ant_ids"], dtype=np.int32)
-    sub_of = np.asarray(core.antenna_subarrays, dtype=int)
-    array_ids = np.asarray(origin["array_ids"], dtype=np.int32)
-    dd_ids = np.asarray(origin["dd_ids"], dtype=np.int32)
-
     tb.open(path, nomodify=False)
     try:
-        stale = [c for c in ("MODEL_DATA", "SIGMA_SPECTRUM")
-                 if c in tb.colnames()]
-        if stale:
-            tb.removecols(stale)
+        present_stale = [c for c in stale if c in tb.colnames()]
+        if present_stale:
+            tb.removecols(present_stale)
         if "CORRECTED_DATA" not in tb.colnames():
             _add_data_column(tb, "CORRECTED_DATA")
         tb.addrows(n)
-        tb.putcol("TIME", t_mjds)
-        tb.putcol("TIME_CENTROID", t_mjds)
-        tb.putcol("INTERVAL", inttime[rows])
-        tb.putcol("EXPOSURE", inttime[rows])
-        tb.putcol("UVW", np.ascontiguousarray(
-            np.stack([us[rows], vs[rows], ws[rows]]) * C))
-        tb.putcol("ANTENNA1", ant_ids[a1[rows]])
-        tb.putcol("ANTENNA2", ant_ids[a2[rows]])
-        tb.putcol("ARRAY_ID", array_ids[sub_of[a1[rows]]])
-        tb.putcol("DATA_DESC_ID", dd_ids[cifs])
-        tb.putcol("FIELD_ID",
-                  np.full(n, int(origin.get("field_id", 0)), dtype=np.int32))
-        for col, values in meta.items():
-            tb.putcol(col, np.ascontiguousarray(values))
+        for col, column in values.items():
+            tb.putcol(col, np.ascontiguousarray(column.T))
 
         # The cubes: [n, nchan, npol] -> the MS's [npol, nchan, n].
         def write(target, cells):
@@ -585,6 +582,42 @@ def save_averaged_ms(core, path, overwrite=False, flag_row=True,
     return path
 
 
+def _write_averaged(tb, src, path, values, stale, rows, cifs, coffs, raw, cal, flags, wt, flag_row):
+    """The main table of `save_averaged_ms` through a tool that makes a table in one go (`new_like`) and takes the cubes rows first."""
+    tb.open(src)
+    try:
+        had_wtsp = "WEIGHT_SPECTRUM" in tb.colnames()
+        n, npol = len(rows), raw.shape[2]
+        windows = [(np.nonzero(cifs == i)[0], slice(coffs[i], coffs[i + 1]))
+                   for i in range(len(coffs) - 1)]
+        weight = np.zeros((n, npol), dtype=np.float32)
+        flagged = np.zeros(n, dtype=bool)
+        for sel, chans in windows:
+            w = np.abs(wt[rows[sel], chans, :]).astype(np.float32)
+            weight[sel] = w.sum(axis=1) / np.maximum((w > 0).sum(axis=1), 1)
+            flagged[sel] = flags[rows[sel], chans, :].all(axis=(1, 2))
+        with np.errstate(divide="ignore"):
+            sigma = np.where(weight > 0, 1.0 / np.sqrt(weight), 0.0)
+        shapes = [(int(coffs[i + 1] - coffs[i]), npol) for i in cifs]
+        cubes = {"DATA": raw, "CORRECTED_DATA": cal, "FLAG": flags}
+        if had_wtsp:
+            cubes["WEIGHT_SPECTRUM"] = np.abs(wt).astype(np.float32)
+        tb.new_like(path, n, {**values, "WEIGHT": weight, "SIGMA": sigma.astype(np.float32),
+                              "FLAG_ROW": flagged if flag_row else np.zeros(n, dtype=bool)},
+                    {name: shapes for name in cubes}, drop=stale)
+    finally:
+        tb.close()
+    tb.open(path, nomodify=False)
+    try:
+        for name, cube in cubes.items():
+            for sel, chans in windows:
+                if sel.size:
+                    tb.putrows(name, sel, cube[rows[sel], chans, :])
+        tb.flush()
+    finally:
+        tb.close()
+
+
 def _update_spectral_windows(tb, path, spw_ids, ifs):
     """Make the SPECTRAL_WINDOW rows describe the (possibly averaged) channels of each IF; rows that already do are left untouched."""
     tb.open(os.path.join(path, "SPECTRAL_WINDOW"), nomodify=False)
@@ -621,6 +654,16 @@ def _put_cube(tb, column, cube, ms_row, if_nchan, extra=None):
 
     Returns the number of MS rows written.
     """
+    if hasattr(tb, "putrows") and len(set(if_nchan)) == 1:
+        # The rows of the spectral windows alternate in the file: all in one pass.
+        rows = np.asarray(ms_row).ravel()
+        order = np.argsort(rows, kind="stable")
+        order = order[rows[order] >= 0]
+        cells = cube.reshape(rows.size, if_nchan[0], cube.shape[2])[order]
+        tb.putrows(column, rows[order], cells)
+        if extra is not None:
+            tb.putrows(extra[0], rows[order], extra[1](cells))
+        return len(order)
     nwritten = 0
     coff = 0
     for i, nch in enumerate(if_nchan):
@@ -636,6 +679,13 @@ def _put_cube(tb, column, cube, ms_row, if_nchan, extra=None):
         order = np.argsort(r)
         r_sorted = r[order]
         cells = cells[order]
+        if hasattr(tb, "putrows"):
+            tb.putrows(column, r_sorted, np.transpose(cells, (0, 2, 1)))
+            if extra is not None:
+                tb.putrows(extra[0], r_sorted, extra[1](cells))
+            nwritten += len(r_sorted)
+            coff += nch
+            continue
         # Contiguous runs can be written in one putcol call.
         breaks = np.nonzero(np.diff(r_sorted) != 1)[0] + 1
         for chunk_r, chunk_c in zip(
@@ -684,11 +734,6 @@ def save_ms(core, path, data_column="CORRECTED_DATA", overwrite=False,
     """
     import shutil
 
-    try:
-        import casatools
-    except ImportError as exc:  # pragma: no cover
-        raise ImportError("writing a Measurement Set requires casatools") from exc
-
     origin = getattr(core, "_ms_origin", None)
     if origin is None:
         raise ValueError(
@@ -706,13 +751,14 @@ def save_ms(core, path, data_column="CORRECTED_DATA", overwrite=False,
         if not overwrite:
             raise FileExistsError(f"{path} exists; pass overwrite=True")
         shutil.rmtree(path)
-    shutil.copytree(src, path)
+    # The parts and the top level of a Multi-MS link to one set of subtables.
+    shutil.copytree(src, path, symlinks=os.path.isdir(os.path.join(src, "SUBMSS")))
 
     ms_row = origin["ms_row"]  # [nrow, nif]
     if_nchan = origin["if_nchan"]
     flags = np.asarray(core.flags())  # [nrow, nctotal, npol]
 
-    tb = casatools.table()
+    tb = tables.get("writing a Measurement Set").table()
     tb.open(path, nomodify=False)
     try:
         _put_cube(
@@ -724,6 +770,7 @@ def save_ms(core, path, data_column="CORRECTED_DATA", overwrite=False,
             vis = np.asarray(vis)
             if data_column not in tb.colnames():
                 _add_data_column(tb, data_column)
+                _copy_column(tb, "DATA", data_column)
             _put_cube(tb, data_column, vis, ms_row, if_nchan)
         tb.flush()
     finally:
@@ -736,4 +783,15 @@ def _add_data_column(tb, name, like="DATA"):
     desc = tb.getcoldesc(like)
     desc.pop("comment", None)
     tb.addcols({name: desc})
+
+
+def _copy_column(tb, source, dest, step=20000):
+    """Fill `dest` with the cells of `source`: the rows difmapy did not load (autocorrelations, other fields) hold then the data, as in CASA, and the column can be read whole."""
+    for start in range(0, tb.nrows(), step):
+        count = min(step, tb.nrows() - start)
+        try:
+            tb.putcol(dest, tb.getcol(source, start, count), start, count)
+        except RuntimeError:  # spectral windows of different shapes
+            for row in range(start, start + count):
+                tb.putcell(dest, row, tb.getcell(source, row))
 

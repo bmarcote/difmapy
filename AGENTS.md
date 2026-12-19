@@ -816,3 +816,13 @@ traced every residual amplitude problem of the calibrated calibrators to its cau
   Selected cells left unexplained become baseline flags at the end. Tests: `test_smartflag.py` (source at the
   phase centre: the default 4.7 mas offset turns the phases so fast that the noise-free file scores 2-3.6 sigma
   on clean baselines) and the selection tests on noisy grids in `test_outliers.py`.
+
+## Measurement Set tables (2026-12-19)
+
+- `io/tables.py` decides who reads and writes the tables: what was given to `tables.use()` (vlbipy's dask-ms backend gives
+  its native tool), else casatools, else vlbipy's native tool. `io/ms.py` and `io/caltable.py` never import casatools.
+- Beyond casatools' `table`, a tool may have `rows_first` (on a query), `getrows`, `putrows`, `new_like` and
+  `parallel_reads`; each is used when present, with the casatools calls as the other branch. Both branches must write
+  the same files: `tests/test_native_tables.py` compares every column, for an MS and a Multi-MS.
+- `save_ms`: a CORRECTED_DATA it adds starts as a copy of DATA. Rows difmapy does not load (autocorrelations, other
+  fields) were undefined before, and CASA could not read the column at all.
