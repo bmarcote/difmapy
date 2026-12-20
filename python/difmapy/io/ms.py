@@ -1,6 +1,6 @@
 """Measurement Set reader and writer (the tables come from `difmapy.io.tables`).
 
-Loads a single-field MS into the in-memory core observation. All spectral windows become IFs (each may have a different number of channels); rows of the same (time, array, baseline) are merged into a single visibility row covering all IFs, as difmap does for UVFITS.
+Loads a single-field MS into the in-memory core observation. All spectral windows become IFs (each may have a different number of channels); rows of the same (integration, array, baseline) are merged into a single visibility row covering all IFs, as difmap does for UVFITS.
 """
 
 from __future__ import annotations
@@ -23,6 +23,46 @@ _CASA_TO_AIPS = {
     5: -1, 6: -3, 7: -4, 8: -2,  # RR RL LR LL
     9: -5, 10: -7, 11: -8, 12: -6,  # XX XY YX YY
 }
+
+
+def _integration_times(time, interval, array, ddid, ant1, ant2):
+    """The time (seconds) of the integration each row belongs to: one value for all its baselines and IFs.
+
+    The core takes equal times as one integration, but the rows of a time-averaged MS need not have equal ones: CASA's `mstransform` (and whatever follows it) leaves the flagged end of a bin out of a row's TIME and INTERVAL, so a partly flagged baseline has an earlier TIME than the others of its bin. Taken as it is, that baseline would be an integration of its own - self-calibrated without the rest of the array, and in no closure phase.
+
+    A row covers TIME -/+ INTERVAL / 2. Rows that overlap are one integration, and its time is the middle of what they cover together. Data without averaging keep their TIME. So do rows whose overlaps would give one baseline and IF the same time twice (subarrays or integration times that do not line up).
+    """
+    time = np.asarray(time, dtype=np.float64)
+    if not time.size:
+        return time.copy()
+    width = np.asarray(interval, dtype=np.float64)
+    reference = time.min()  # small numbers: exact to nanoseconds
+    middle = time - reference
+    low, high = middle - width / 2.0, middle + width / 2.0
+    order = np.lexsort((low, array))
+    # The end of everything before a row, starting anew for every array (which are laid out one after the other).
+    _, number = np.unique(np.asarray(array)[order], return_inverse=True)
+    shift = number * (high.max() - low.min() + 1.0)
+    end = np.maximum.accumulate(high[order] + shift)
+    new = np.ones(time.size, dtype=bool)
+    # Rounded times may overlap a little.
+    new[1:] = low[order][1:] + shift[1:] >= end[:-1] - 0.1 * width[order][1:]
+    starts = np.flatnonzero(new)
+    integration = np.empty(time.size, dtype=np.int64)
+    integration[order] = np.cumsum(new) - 1
+    centre = (np.minimum.reduceat(low[order], starts)
+              + np.maximum.reduceat(high[order], starts)) / 2.0
+    out = centre[integration]
+    keys = (ddid, ant2, ant1, integration)
+    by_row = np.lexsort(keys)
+    repeated = np.ones(time.size - 1, dtype=bool)
+    for key in keys:
+        values = np.asarray(key)[by_row]
+        repeated &= values[1:] == values[:-1]
+    clash = np.zeros(starts.size, dtype=bool)
+    clash[integration[by_row][1:][repeated]] = True
+    out[clash[integration]] = middle[clash[integration]]
+    return out + reference
 
 
 def load_ms(path, field=None, data_column="DATA", wtscale=1.0):
@@ -105,6 +145,7 @@ def load_ms(path, field=None, data_column="DATA", wtscale=1.0):
     ddid = sel.getcol("DATA_DESC_ID").astype(int)
     uvw_m = tables.rows_first(sel, "UVW")  # [n, 3] metres
     exposure = sel.getcol("EXPOSURE").astype(np.float32)
+    time = _integration_times(time, sel.getcol("INTERVAL"), arr, ddid, a1, a2)
     flag_row = sel.getcol("FLAG_ROW").astype(bool)
     sel.close()
 
@@ -130,8 +171,8 @@ def load_ms(path, field=None, data_column="DATA", wtscale=1.0):
     nctotal = int(np.sum(if_nchan))
     nif = len(if_nchan)
 
-    # ---- merge rows of the same (time, array, baseline) ----
-    order = np.lexsort((a2, a1, arr, time))
+    # ---- merge rows of the same (integration, array, baseline) ----
+    order = np.lexsort((exposure, a2, a1, arr, time))
     new = np.ones(nsel, dtype=bool)
     new[1:] = np.any([np.diff(k[order]) != 0 for k in (time, arr, a1, a2)], axis=0)
     row_of = np.empty(nsel, dtype=int)
@@ -155,7 +196,7 @@ def load_ms(path, field=None, data_column="DATA", wtscale=1.0):
     offset = np.searchsorted(arrays, arr) * nant_tab
     ant1 = (offset + a1)[first].astype(np.uint32)
     ant2 = (offset + a2)[first].astype(np.uint32)
-    # The last MS row of a merged row gives its UVW and exposure.
+    # The MS row with the longest exposure (the last of them) gives a merged row its UVW and exposure: the IFs of a partly flagged bin differ.
     last = order[np.append(np.flatnonzero(new)[1:], nsel) - 1]
     uvw = uvw_m[last].astype(np.float64) / C
     inttime = exposure[last]

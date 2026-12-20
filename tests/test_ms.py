@@ -372,3 +372,69 @@ def test_casa_applies_the_flag_commands_like_save_flags(ms_path, tmp_path):
         # save() writes the same list, by default.
         files = obs.save(str(tmp_path / "sess"), quiet=False, verbose=False, ms=False)
         assert files["flags"].endswith("sess.flagcmd")
+
+
+def test_a_partly_flagged_bin_is_one_integration(ms_path, tmp_path):
+    """CASA leaves the flagged end of a time bin out of a row's TIME and INTERVAL. That baseline still belongs to the integration of the others: taken alone it would be self-calibrated without the rest of the array."""
+    import shutil
+
+    from difmapy.io.ms import save_flags
+    path = str(tmp_path / "partly.ms")
+    shutil.copytree(ms_path, path)
+    tb = casatools.table()
+    tb.open(path, nomodify=False)
+    time, interval, exposure = (tb.getcol(c) for c in ("TIME", "INTERVAL", "EXPOSURE"))
+    a1, a2, ddid, uvw = (tb.getcol(c) for c in ("ANTENNA1", "ANTENNA2", "DATA_DESC_ID", "UVW"))
+    # A third of the 60 s is left on one baseline, and on another one in its first IF only.
+    part = ((a1 == 0) & (a2 == 1)) | ((a1 == 1) & (a2 == 3) & (ddid == 0))
+    start = time - interval / 2
+    interval[part] /= 3
+    exposure[part] /= 3
+    tb.putcol("TIME", start + interval / 2)
+    tb.putcol("INTERVAL", interval)
+    tb.putcol("EXPOSURE", exposure)
+    tb.close()
+
+    whole, partly = difmapy.load(ms_path), difmapy.load(path)
+    assert partly._core.ntimes == whole._core.ntimes
+    for before, after in zip(whole._core.rows(), partly._core.rows()):
+        np.testing.assert_allclose(after, before, rtol=0, atol=1e-6)   # the time too, and the uvw of the whole rows
+    np.testing.assert_array_equal(partly._core.calibrated_cube()[0], whole._core.calibrated_cube()[0])
+    results = []
+    for o in (whole, partly):
+        o.select("I")
+        o.addcmp(FLUX, X0_MAS + 3.0, Y0_MAS)       # phases to solve for
+        results.append(o.selfcal(quiet=False, verbose=False, mintel=3, flag=True))
+    assert results[0]["nbins"] == results[1]["nbins"] and results[0]["nbadtel"] == results[1]["nbadtel"]
+    assert results[1]["fit_after"]["rms"] == pytest.approx(results[0]["fit_after"]["rms"], rel=1e-5)
+
+    # The flags go back to the rows they came from.
+    partly = difmapy.load(path)
+    partly.flag(station="AN1")
+    save_flags(partly._core)
+    tb.open(path)
+    row_flags = tb.getcol("FLAG").all(axis=(0, 1))
+    tb.close()
+    np.testing.assert_array_equal(row_flags, (a1 == 1) | (a2 == 1))
+
+
+def test_integration_times():
+    from difmapy.io.ms import _integration_times
+
+    def times(rows, array=None):
+        time, interval, ant1, ant2, ddid = (np.array(c) for c in zip(*rows))
+        array = np.zeros(time.size, int) if array is None else np.array(array)
+        return _integration_times(5e9 + time, interval, array, ddid, ant1, ant2) - 5e9
+
+    # Two whole bins, a scan that starts at 33 s, and its short last bin.
+    rows = [(5, 10, 0, 1, 0), (5, 10, 0, 1, 1), (2, 4, 0, 2, 0), (3, 6, 0, 2, 1), (9, 2, 1, 2, 0), (15, 10, 0, 1, 0),
+            (11, 2, 0, 2, 0), (38, 10, 0, 1, 0), (46, 6, 0, 1, 0), (44, 2, 0, 2, 0)]
+    np.testing.assert_allclose(times(rows), [5, 5, 5, 5, 5, 15, 15, 38, 46, 46], atol=1e-6)
+    # Nothing averaged (also without an INTERVAL): the times stay.
+    for width in (2, 0):
+        rows = [(2 * k, width, a, b, 0) for k in range(4) for a, b in ((0, 1), (0, 2), (1, 2))]
+        np.testing.assert_array_equal(times(rows), [r[0] for r in rows])
+    # An 8-s row over four 2-s rows of another baseline: one baseline cannot have the same time four times.
+    rows = [(4, 8, 0, 1, 0)] + [(1 + 2 * k, 2, 2, 3, 0) for k in range(4)]
+    np.testing.assert_allclose(times(rows), [4, 1, 3, 5, 7], atol=1e-6)
+    np.testing.assert_allclose(times(rows[:2] + rows[3:4], array=[0, 1, 1]), [4, 1, 5], atol=1e-6)
