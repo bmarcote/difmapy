@@ -180,6 +180,54 @@ For amplitude corrections with error bars, and protection against a
 station that has biased the model, `gscale(bayes=True)`: see
 [Bayesian amplitude calibration](bayes-gscale.md).
 
+## A model the station errors have no part in
+
+`modelfit` fits data that carry the errors of the station gains, and
+`selfcal` then fits the gains to that model. An error that both share is
+never noticed: the residuals are small and the image is wrong. It shows
+most on a bright, structured source with uncertain amplitudes.
+
+Every station error multiplies all the baselines of its station, and drops
+out of the *closure* quantities. `closurefit` fits the source with the
+gains eliminated, so only what the closures hold enters the model:
+
+```python
+r = obs.closurefit(quiet=False)   # up to 5 circular Gaussians; replaces the model
+obs.selfcal(phase=True, solint="scan")
+obs.gscale()
+obs.selfcal(phase=True, solint="scan")
+```
+
+`r["corrections"]` holds the amplitude factor each station would need, per
+IF. Nothing is applied to the data. The model's position is that of the
+present phases and its flux density follows the array's amplitude scale;
+closures hold neither.
+
+Closures alone cannot tell the size of a smooth source from amplitudes
+that fall towards the outer stations. The fit therefore lets the phases
+vary freely, but takes a station's amplitude as one level per IF
+(`amp_prior`, 20%) that changes little in time (`amp_drift`, 5%). With few
+stations, or a faint source, some of that ambiguity remains, and the
+station levels are then uncertain although the closures fit.
+
+### Is the model right?
+
+```python
+obs.closure_stats()
+# closure_stats: reduced chi-squared of the closures 1.93 (7606 closures, 1% error floor); worst baselines ...
+```
+
+`moddif` improves with every self-calibration, whether the model is right
+or not. `closure_stats` does not move, because no station gain changes a
+closure. Near 1 the model is right to the `error_floor` (1% of each
+visibility); well above it the structure is still missing something, or a
+baseline has an error of its own, which it names. No self-calibration
+removes that one.
+
+`closure_invariants` returns the numbers themselves, the closure phases
+and amplitudes of every triangle as one complex number each
+([Thyagarajan et al. 2022](https://arxiv.org/abs/2108.11399)).
+
 ## Constraining stations
 
 ```python

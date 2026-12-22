@@ -35,7 +35,7 @@ COMMANDS = (
     "selfant", "startmod", "flag_solutions", "unflag_solutions",
     "resoff", "clroff",
     # models
-    "addcmp", "seed_model", "modelfit", "rmodel", "wmodel",
+    "addcmp", "seed_model", "modelfit", "closurefit", "rmodel", "wmodel",
     # geometry
     "shift", "unshift",
     # plots
@@ -44,7 +44,7 @@ COMMANDS = (
     # output
     "wobs", "wmap", "wdmap", "wbeam", "wwins", "rwins", "save",
     # data access
-    "closure_phases", "spectrum", "scans",
+    "closure_phases", "closure_stats", "closure_invariants", "spectrum", "scans",
 )
 
 

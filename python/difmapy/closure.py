@@ -16,7 +16,9 @@ from __future__ import annotations
 
 import math
 import warnings
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, replace
+from typing import Optional
 
 import numpy as np
 
@@ -359,7 +361,7 @@ def _seeds(axis, drop, flux, count):
 
 
 def fit_components(data: ClosureData, ncomp: int = 5, amp_prior: float = 0.2, amp_drift: float = 0.05,
-                   field: float = 0.0, seeds: int = 4, swaps: int = 2) -> dict:
+                   field: float = 0.0, seeds: int = 4, swaps: int = 2, starts: Optional[tuple] = None) -> dict:
     """Up to `ncomp` circular Gaussians fitted with the station gains eliminated; see the module text.
 
     A component is kept when chi-squared (scaled to one per closure) drops by twice what the Bayesian information
@@ -369,6 +371,7 @@ def fit_components(data: ClosureData, ncomp: int = 5, amp_prior: float = 0.2, am
     """
     n = max(data.nclosure, 1)
     res = data.resolution
+    starts = starts or (0.1 * amp_prior, amp_prior)
     half = field or 12.0 * res
     some = np.arange(len(data.vis))[::max(1, len(data.vis) // SEARCH_UNITS)]
     few = data.take(some)
@@ -393,20 +396,41 @@ def fit_components(data: ClosureData, ncomp: int = 5, amp_prior: float = 0.2, am
             fit = new
         return fit
 
-    fit = grow(min((_fit(data, [[start, 0.0, 0.0, w * res]], _Gains(data, amp_prior, amp_drift))
-                    for w in (0.15, 0.5, 1.5)), key=lambda t: t[1]))
-    for _ in range(swaps):
-        better = False
-        for i in range(len(fit[0]) - 1, 0, -1):
-            without = _fit(data, np.delete(fit[0], i, axis=0), fit[2])
-            new = add(without[0], without[2])
-            if new is not None and fit[1] - new[1] > 0.003 * fit[1] + 5.0:
-                fit, better = new, True
-        if not better:
-            break
-        fit = grow(fit)
-    theta, cost, gains = fit
+    def improve(fit):
+        for _ in range(swaps):
+            better = False
+            for i in range(len(fit[0]) - 1, 0, -1):
+                without = _fit(data, np.delete(fit[0], i, axis=0), fit[2])
+                new = add(without[0], without[2])
+                if new is not None and fit[1] - new[1] > 0.003 * fit[1] + 5.0:
+                    fit, better = new, True
+            if not better:
+                break
+            fit = grow(fit)
+        return fit
+
+    def run(prior):
+        """Grown with the levels held to `prior`, then fitted and searched again with the prior asked for."""
+        fit = grow(min((_fit(data, [[start, 0.0, 0.0, w * res]], _Gains(data, prior, min(amp_drift, prior)))
+                        for w in (0.15, 0.5, 1.5)), key=lambda t: t[1]))
+        relaxed = _Gains(data, amp_prior, amp_drift)
+        relaxed.level = fit[2].level.copy()
+        return improve(grow(_fit(data, fit[0], relaxed)))
+
+    # While the model is still one or two components, free amplitudes take up what it misses and it can grow into a
+    # poor solution (3C345: chi-squared 6 per closure instead of 2, one station x0.34). Held tight at first they
+    # cannot, but then a station really far off misleads it. With six sets of random station errors on 3C345 each way
+    # failed once or twice and never both: both are run, and the better one is kept.
+    with ThreadPoolExecutor(len(starts)) as pool:
+        theta, cost, gains = min(pool.map(run, starts), key=lambda t: t[1])
+    # Closures do not hold the flux scale, the priors only weakly: the median station sets it, as in gscale.
+    seen = data.present
+    typical = [np.median([gains.level[k, s] for k in range(gains.nif) if seen[data.if_index == k, s].any()])
+               for s in range(data.nant) if seen[:, s].any()]
+    shift = float(np.median(typical))
     chisq = cost - gains.penalty()
+    gains.level -= shift
+    theta = theta * [math.exp(2.0 * shift), 1.0, 1.0, 1.0]
     here = data.present
     with warnings.catch_warnings():
         warnings.simplefilter("ignore", RuntimeWarning)
