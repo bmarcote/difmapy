@@ -151,6 +151,56 @@ def _select(data: dict, baseline: tuple, spw: int, bins) -> np.ndarray:
     return selected
 
 
+def _closing_grid(seed=5, nant=8, nscan=8, nbin=10, snr=60.0, wander=4.0):
+    """Raw data of a bright source: free phases and rates per station and scan, wander inside the scans."""
+    rng = np.random.default_rng(seed)
+    a, b = np.triu_indices(nant, 1)
+    segment = np.repeat(np.arange(nscan), nbin)
+    times = segment * 600.0 + 15.0 * np.tile(np.arange(nbin), nscan)
+    phase = np.cumsum(rng.normal(0, np.radians(wander), (nant, nscan, nbin)), axis=2)
+    phase += rng.uniform(-3, 3, (nant, nscan, 1)) + rng.normal(0, 0.4, (nant, nscan, 1)) * np.arange(nbin)
+    g = np.exp(1j * phase.reshape(nant, -1))
+    shape = (len(a), 1, 4, 2, len(times))
+    vis = (g[a] * np.conj(g[b]))[:, None, None, None, :] + (rng.normal(size=shape) + 1j * rng.normal(size=shape)) / snr
+    return vis, a, b, times, segment, nant
+
+
+def test_closures_find_the_error_of_one_baseline_under_the_wander_of_the_stations():
+    vis, a, b, times, segment, nant = _closing_grid()
+    truth = np.zeros(vis.shape, dtype=bool)
+    truth[4, 0, 1, :, 23:26] = True                                        # one baseline, one block, three bins: 20%
+    vis[truth] *= 1.0 + 0.2 * np.exp(1j)
+    grid = VisGrid(vis, np.ones(vis.shape), a, b, times, segment, nant)
+    plain = find_outliers(grid, OutlierSettings(align_phases=True))
+    found = find_outliers(grid, OutlierSettings(align_phases=True, closures=True))
+    assert not plain.cell_flags(grid)[truth].any()
+    assert found.baseline_flags[truth].all() and found.cell_flags(grid)[~truth].mean() < 1e-3
+
+
+def test_closures_blame_the_station_with_interference_on_all_its_baselines_and_nothing_that_closes():
+    vis, a, b, times, segment, nant = _closing_grid(seed=6)
+    rng = np.random.default_rng(1)
+    mine = (a == 3) | (b == 3)
+    hit = np.zeros(vis.shape, dtype=bool)
+    hit[mine, 0, 2, 0, 42:45] = True
+    vis[hit] += 0.25 * np.exp(2j * np.pi * rng.random(int(hit.sum())))
+    vis[(a == 5) | (b == 5), ..., 61:63] *= 0.97                           # a gain error closes: not for this test
+    grid = VisGrid(vis, np.ones(vis.shape), a, b, times, segment, nant)
+    settings = OutlierSettings(align_phases=True, closures=True)
+    nothing = np.zeros((nant,) + vis.shape[1:], dtype=bool), np.zeros(vis.shape, dtype=bool)
+    from difmapy.closing import closure_flags
+    antennas, alone = closure_flags(grid, settings, *nothing)
+    assert antennas[3, 0, 2, 0, 42:45].all() and antennas.sum() == 3
+    assert not alone[..., 61:63].any()
+
+
+def test_closures_leave_faint_clean_data_alone():
+    vis, a, b, times, segment, nant = _closing_grid(seed=7, snr=1.0)
+    grid = VisGrid(vis, np.ones(vis.shape), a, b, times, segment, nant)
+    one, two = (find_outliers(grid, OutlierSettings(align_phases=True, closures=c)).cell_flags(grid) for c in (False, True))
+    assert (two & ~one).mean() < 1e-4
+
+
 def test_a_selection_blames_the_antenna_whose_other_baselines_depart_and_nothing_elsewhere():
     data = _grid()
     data["vis"][_baselines_of(data, 2), 0, :, :, 33] *= 4.0               # outside the selection: left alone

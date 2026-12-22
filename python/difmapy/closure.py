@@ -8,6 +8,7 @@ Every calibration error of a station multiplies the visibilities of all its base
 2. **Phases are free in every integration; amplitudes are not.** The log-amplitude of a station is a level per IF for the whole observation (prior `amp_prior`) plus a deviation per integration (prior `amp_drift`). Closures alone cannot tell the size of a smooth source from amplitudes falling towards the outer stations; that the errors of the Tsys are nearly constant while the baselines rotate does. ``amp_drift = inf`` leaves the closures alone.
 3. **A fractional error floor** (`error_floor`, 1%) stands for what no station gain describes (bandpass mismatch, polarization leakage). Without it a few baselines between the largest dishes decide the fit of a bright source.
 4. **New components are searched where they help with the gains solved again**: the expected drop of chi-squared at every position, not the peak of a residual map - half of an off-centre component is taken up by the gains. At the limit every component is taken out in turn and searched for again.
+5. **A component has to repeat.** What no station gain describes and the noise does not include (a baseline or a subband in error, structure the Gaussians cannot follow) also asks for components, at any chi-squared. The flux of each is measured on its own in independent parts of the data (blocks of time, halves of the IFs), and one whose fluxes scatter too much for their mean is taken out (`component_repeats`).
 
 Closures hold neither the total flux density nor the position. The priors on the levels keep the flux scale of the array; the position is that of the visibilities as they are calibrated.
 """
@@ -22,7 +23,8 @@ from typing import Optional
 
 import numpy as np
 
-__all__ = ["ClosureData", "closure_chisq", "closure_data", "closure_invariants", "fit_components", "position_shift"]
+__all__ = ["ClosureData", "closure_chisq", "closure_data", "closure_invariants", "component_repeats", "fit_components",
+           "position_shift", "station_variations"]
 
 MAS = math.pi / 180.0 / 3600e3
 #: Visibility of a circular Gaussian: ``exp(-GAUSS * (fwhm * uv distance)^2)``.
@@ -34,6 +36,10 @@ MIN_WIDTH = 1e-3
 COLD_ITERATIONS, WARM_ITERATIONS = 16, 3
 #: Integrations x IFs on which new components are searched (evenly spread; the fits kept use all of them).
 SEARCH_UNITS = 200
+#: Parts of the data the components are compared between: blocks of time x halves of the IFs.
+TIME_BLOCKS, IF_HALVES = 4, 2
+#: Gap [s] between two integrations that starts another scan, for `station_variations`.
+SCAN_GAP = 60.0
 
 
 @dataclass(frozen=True)
@@ -360,14 +366,61 @@ def _seeds(axis, drop, flux, count):
     return [(flux[y, x], axis[x], axis[y]) for y, x in at]
 
 
+def _parts(data: ClosureData) -> np.ndarray:
+    """The part of the data each unit belongs to: `TIME_BLOCKS` blocks with as many integrations, x `IF_HALVES`."""
+    times, at = np.unique(data.time, return_inverse=True)
+    block = at * TIME_BLOCKS // len(times)
+    nif = int(data.if_index.max()) + 1
+    return block * IF_HALVES + data.if_index * IF_HALVES // nif
+
+
+def _repeats(data: ClosureData, theta: np.ndarray, gains) -> dict:
+    G = gains.factor(data)
+    P = _model(theta, data) * G
+    turn = np.exp(-1j * np.angle(P))
+    residual, w, projector = (data.vis - P) * turn, data.weight, _Projector(data, gains, np.abs(P))
+    # Every component with a flux of 1 Jy: how the prediction changes with its flux, all of them at once.
+    unit = np.stack([_model([[1.0, *row[1:]]], data) for row in theta], axis=-1) * (G * turn)[:, :, None]
+    gradient = np.einsum("ub,ubi->ui", w * residual.real, unit.real) + np.einsum("ub,ubi->ui", w * residual.imag, unit.imag)
+    curvature = np.einsum("ub,ubi->ui", w, np.abs(unit) ** 2)
+    # The phases and deviations are those of each unit and are projected out; the levels are common to all of them.
+    given, solved = projector.directions(unit)
+    for B, X, y in zip(given[:2], solved[:2], projector.rhs(residual)[:2]):
+        curvature -= np.einsum("uni,uni->ui", B, X)
+        gradient -= np.einsum("uni,un->ui", X, y)
+    part = _parts(data)
+    total, weight = (np.stack([x[part == k].sum(axis=0) for k in np.unique(part)]) for x in (gradient, curvature))
+    weight = np.maximum(weight, 1e-30)
+    fluxes = theta[:, 0] + total / weight                                    # [part, component]
+    mean = (weight * fluxes).sum(axis=0) / weight.sum(axis=0)
+    n = len(fluxes)
+    scatter = np.sqrt((weight * (fluxes - mean) ** 2).sum(axis=0) / weight.sum(axis=0) / max(n - 1, 1))
+    error = np.maximum(scatter, 1.0 / np.sqrt(weight.sum(axis=0)))           # never better than the noise allows
+    return {"parts": fluxes.T, "mean": mean, "error": error, "repeat": mean / error if n > 1 else np.full(len(theta), np.nan)}
+
+
+def component_repeats(data: ClosureData, theta: np.ndarray, amp_prior: float = 0.2, amp_drift: float = 0.05) -> dict:
+    """The flux of every component measured on its own in independent parts of the data, the station gains free.
+
+    A component of the source has the same flux in each; one that stands for an error of some baselines, subbands or
+    hours does not. Returns `parts` [component, part], their weighted `mean`, its `error` from the scatter between the
+    parts and `repeat`, the mean in units of that error.
+    """
+    theta = np.asarray(theta, float)
+    return _repeats(data, theta, _cost(data, theta, _Gains(data, amp_prior, amp_drift))[1])
+
+
 def fit_components(data: ClosureData, ncomp: int = 5, amp_prior: float = 0.2, amp_drift: float = 0.05,
-                   field: float = 0.0, seeds: int = 4, swaps: int = 2, starts: Optional[tuple] = None) -> dict:
+                   field: float = 0.0, seeds: int = 4, swaps: int = 2, starts: Optional[tuple] = None,
+                   min_repeat: float = 12.0) -> dict:
     """Up to `ncomp` circular Gaussians fitted with the station gains eliminated; see the module text.
 
     A component is kept when chi-squared (scaled to one per closure) drops by twice what the Bayesian information
-    criterion asks for its four parameters. `field` is the half-width searched [mas], 0 for 12 resolution elements.
-    Returns `components` (rows of flux, x, y, fwhm), `chisq` with these gains, the `level` (log-amplitude [if, station]
-    of the data over the model) and the `drift` rms per station.
+    criterion asks for its four parameters, and at the end only if its flux repeats between parts of the data to
+    `min_repeat` times its error (`component_repeats`; 0 keeps all). `field` is the half-width searched [mas], 0 for 12
+    resolution elements. Returns `components` (rows of flux, x, y, fwhm), `chisq` with these gains, the `level`
+    (log-amplitude [if, station] of the data over the model), the `drift` rms per station, the `repeat` of every
+    component and those `dropped` (rows of flux, x, y, fwhm, repeat).
     """
     n = max(data.nclosure, 1)
     res = data.resolution
@@ -377,6 +430,11 @@ def fit_components(data: ClosureData, ncomp: int = 5, amp_prior: float = 0.2, am
     few = data.take(some)
     start = 1.2 * float(np.median(np.abs(data.vis[data.weight > 0])))
 
+    def physical(theta):
+        """Emission, inside the area searched, and none of it so wide that only the shortest baselines see it."""
+        away = np.hypot(theta[:, 1] - theta[0, 1], theta[:, 2] - theta[0, 2])
+        return bool((theta[:, 0] > 0).all() and (away < 1.5 * half).all() and (theta[:, 3] < half).all())
+
     def add(theta, gains):
         """The best fit with one more component, on some of the units, then on all."""
         near = gains.copy(some)
@@ -385,8 +443,13 @@ def fit_components(data: ClosureData, ncomp: int = 5, amp_prior: float = 0.2, am
         if not tries:
             return None
         # A few steps tell the promising starts from the rest: only the best two are followed to the end.
-        best = min((_fit(few, t[0], t[2], niter=25) for t in sorted(tries, key=lambda t: t[1])[:2]), key=lambda t: t[1])
-        return _fit(data, best[0], best[2].restarted(data))
+        followed = [_fit(few, t[0], t[2], niter=25) for t in sorted(tries, key=lambda t: t[1])[:2]]
+        followed = [t for t in followed if physical(t[0])]
+        if not followed:
+            return None
+        best = min(followed, key=lambda t: t[1])
+        new = _fit(data, best[0], best[2].restarted(data))
+        return new if physical(new[0]) else None
 
     def grow(fit):
         while len(fit[0]) < ncomp:
@@ -423,6 +486,13 @@ def fit_components(data: ClosureData, ncomp: int = 5, amp_prior: float = 0.2, am
     # failed once or twice and never both: both are run, and the better one is kept.
     with ThreadPoolExecutor(len(starts)) as pool:
         theta, cost, gains = min(pool.map(run, starts), key=lambda t: t[1])
+    dropped = []
+    repeats = _repeats(data, theta, gains)["repeat"]
+    while min_repeat and len(theta) > 1 and np.nanmin(repeats[1:], initial=np.inf) < min_repeat:
+        worst = 1 + int(np.nanargmin(repeats[1:]))                # the first one holds the position
+        dropped.append([*theta[worst], repeats[worst]])
+        theta, cost, gains = _fit(data, np.delete(theta, worst, axis=0), gains)
+        repeats = _repeats(data, theta, gains)["repeat"]
     # Closures do not hold the flux scale, the priors only weakly: the median station sets it, as in gscale.
     seen = data.present
     typical = [np.median([gains.level[k, s] for k in range(gains.nif) if seen[data.if_index == k, s].any()])
@@ -436,8 +506,9 @@ def fit_components(data: ClosureData, ncomp: int = 5, amp_prior: float = 0.2, am
         warnings.simplefilter("ignore", RuntimeWarning)
         drift = np.sqrt(np.nanmean(np.where(here, gains.drift, np.nan) ** 2, axis=0))
     seen = np.array([[bool(here[data.if_index == k, s].any()) for s in range(data.nant)] for k in range(gains.nif)])
+    scale = math.exp(2.0 * shift)
     return {"components": theta, "chisq": chisq, "nclosure": n, "level": np.where(seen, gains.level, np.nan),
-            "drift": drift}
+            "drift": drift, "repeat": repeats, "dropped": [[row[0] * scale, *row[1:]] for row in dropped]}
 
 
 def closure_chisq(data: ClosureData, model: np.ndarray) -> dict:
@@ -455,6 +526,58 @@ def closure_chisq(data: ClosureData, model: np.ndarray) -> dict:
     with np.errstate(invalid="ignore", divide="ignore"):
         return {"chisq": float(r2.sum()), "nclosure": data.nclosure, "baseline": per_baseline / (count * share),
                 "station": station / (station_count * share)}
+
+
+def station_variations(data: ClosureData, model: np.ndarray, interval: float = 20.0) -> list[dict]:
+    """How much each station's phase and amplitude still move against `model` within every scan.
+
+    The closures cannot show this: it is what a solution per scan leaves behind. The gains are solved in every
+    integration, averaged over the IFs and `interval` seconds, and each scan's own mean is taken off; the phases are
+    relative to the median station. One dict per scan and station: `station`, `start`, `stop` (the times of `data`),
+    `bins`, `phase_rms`, `phase_range` (highest - lowest), `phase_error` (of one bin) [deg] and `amp_rms` (relative).
+    """
+    model = np.where(model == 0, 1e-30, model)
+    gains = _solve_gains(data, model, _Gains(data, math.inf, math.inf))
+    here = data.present
+    amp = gains.level[data.if_index] + gains.drift
+    power = _by_station(data, data.weight * np.abs(model * gains.factor(data)) ** 2, 1)      # 1 / phase error^2
+    reference = int(np.argmax((power * here).sum(axis=0)))
+    kept = here[:, reference]
+    turned = np.where(here, np.exp(1j * (gains.phase - gains.phase[:, reference][:, None])), 0.0)
+    times = np.unique(data.time)
+    scan_of = np.cumsum(np.r_[0, np.diff(times) > SCAN_GAP])[np.searchsorted(times, data.time)]
+    out = []
+    for scan in np.unique(scan_of[kept]):
+        rows = np.flatnonzero(kept & (scan_of == scan))
+        start = data.time[rows].min()
+        bins, at = np.unique(np.floor((data.time[rows] - start) / interval), return_inverse=True)
+        if len(bins) < 3:
+            continue
+        shape = (len(bins), data.nant)
+        z, w, a = np.zeros(shape, complex), np.zeros(shape), np.zeros(shape)
+        weight = power[rows] * here[rows]
+        for k in range(int(data.if_index.max()) + 1):
+            mine = data.if_index[rows] == k
+            if not mine.any():
+                continue
+            # Every IF has its own phase and level: they go first.
+            total = (weight[mine] * turned[rows][mine]).sum(axis=0)
+            level = (weight[mine] * amp[rows][mine]).sum(axis=0) / np.maximum(weight[mine].sum(axis=0), 1e-30)
+            np.add.at(z, at[mine], weight[mine] * turned[rows][mine] * np.exp(-1j * np.angle(total)))
+            np.add.at(a, at[mine], weight[mine] * (amp[rows][mine] - level))
+            np.add.at(w, at[mine], weight[mine])
+        seen = w > 0
+        phase = np.where(seen, np.angle(z), np.nan)
+        phase = phase - np.nanmedian(phase, axis=1, keepdims=True)
+        for s in np.flatnonzero(seen.sum(axis=0) >= 3):
+            x = phase[seen[:, s], s]
+            x = np.degrees(np.angle(np.exp(1j * (x - np.angle(np.exp(1j * x).mean())))))
+            y = (a[:, s] / np.maximum(w[:, s], 1e-30))[seen[:, s]]
+            out.append({"station": data.antennas[s], "start": float(start), "stop": float(data.time[rows].max()),
+                        "bins": len(x), "phase_rms": float(np.sqrt((x ** 2).mean())), "phase_range": float(np.ptp(x)),
+                        "phase_error": float(np.degrees(np.median(1.0 / np.sqrt(w[seen[:, s], s])))),
+                        "amp_rms": float(y.std())})
+    return out
 
 
 def position_shift(data: ClosureData, theta: np.ndarray) -> tuple[float, float]:

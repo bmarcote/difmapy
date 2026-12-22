@@ -44,7 +44,7 @@ COMMANDS = (
     # output
     "wobs", "wmap", "wdmap", "wbeam", "wwins", "rwins", "save",
     # data access
-    "closure_phases", "closure_stats", "closure_invariants", "spectrum", "scans",
+    "closure_phases", "closure_stats", "closure_invariants", "component_check", "station_variations", "spectrum", "scans",
 )
 
 

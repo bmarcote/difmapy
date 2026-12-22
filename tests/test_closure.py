@@ -68,6 +68,37 @@ def test_finds_the_source_and_the_station_levels_through_large_gain_errors():
     np.testing.assert_allclose(spread(fit["level"]), spread(level), atol=0.02)
 
 
+def test_a_component_that_does_not_repeat_is_dropped():
+    data, _ = simulated(TWO)
+    # An error no station gain describes, in a quarter of the time: 5% of the flux at a place of its own.
+    ghost = closure._model(np.array([[0.05, -9.0, 5.0, 0.1]]), data)
+    vis = data.vis.copy()
+    early = data.time < np.quantile(data.time, 0.25)
+    vis[early] += ghost[early]
+    data = closure.replace(data, vis=vis)
+    three = np.vstack([TWO, [[0.0125, -9.0, 5.0, 0.1]]])
+    found = closure.component_repeats(data, three)
+    assert (found["repeat"][:2] > 50).all() and found["repeat"][2] < 4
+    np.testing.assert_allclose(found["parts"][2], [0.05, 0.05, 0, 0, 0, 0, 0, 0], atol=0.008)
+    loose = closure.fit_components(data, ncomp=5, min_repeat=0)
+    kept = closure.fit_components(data, ncomp=5)
+    assert len(kept["components"]) == 2 < len(loose["components"]) and kept["dropped"]
+    assert np.hypot(*(np.subtract(kept["dropped"][0][1:3], kept["components"][0, 1:3]) - [-9.0, 5.0])) < 1.5
+
+
+def test_station_variations_finds_the_station_that_moves_within_the_scan():
+    data, _ = simulated(TWO, ntime=60, phase=0.0)
+    data = closure.replace(data, time=data.time / 6.0 + 1000.0 * (data.time >= 30 * 60.0))      # two scans of 5 min
+    wander = np.radians(25.0) * np.sin(2 * np.pi * (data.time % 1000.0) / 200.0) * (data.time < 1000.0)
+    gain = np.exp(1j * wander[:, None] * ((data.ant1 == 2).astype(float) - (data.ant2 == 2)))
+    vis = data.vis * gain * np.exp(1j * 0.7 * ((data.ant1 == 4).astype(float) - (data.ant2 == 4)))   # E: constant
+    found = closure.station_variations(closure.replace(data, vis=vis), closure._model(TWO, data))
+    rms = {(r["station"], r["start"] < 1000.0): r["phase_rms"] for r in found}
+    assert rms["C", True] == pytest.approx(25.0 / np.sqrt(2), abs=2.5)
+    assert max(v for k, v in rms.items() if k != ("C", True)) < 3.0
+    assert {r["bins"] for r in found} == {15}
+
+
 def test_a_missing_station_and_flagged_baselines_are_no_obstacle():
     data, _ = simulated(TWO, amp=0.1, phase=1.0)
     weight = data.weight.copy()
@@ -96,6 +127,18 @@ def test_closurefit_replaces_the_model_and_gives_the_corrections(corrupted_uvfit
     assert obs.closure_stats(verbose=False)["rchisq"] == pytest.approx(before, rel=0.05, abs=0.02)
 
 
+def test_the_checks_of_an_observation(uvfits_file, capsys):
+    obs = difmapy.load(str(uvfits_file))
+    with pytest.raises(ValueError, match="no model"):
+        obs.component_check()
+    obs.closurefit(verbose=False)
+    checked = obs.component_check()
+    assert len(checked) == len(obs.model) and checked[0]["repeat"] > 8
+    assert "independent parts" in capsys.readouterr().out
+    assert obs.component_check(quiet=True, verbose=False) is None
+    assert all(r["phase_rms"] < 10 for r in obs.station_variations())
+
+
 def test_closure_invariants_of_an_observation(uvfits_file):
     obs = difmapy.load(str(uvfits_file))
     found = obs.closure_invariants(if_index=1)
@@ -113,3 +156,15 @@ def test_says_what_is_missing(uvfits_file):
     obs.ignore(*obs.antennas[2:])
     with pytest.raises(ValueError, match="no closures"):
         obs.closurefit(verbose=False)
+
+
+def test_components_are_emission_inside_the_field():
+    """An error of one short baseline asks for a negative or a huge component: neither is fitted."""
+    data, _ = simulated(TWO)
+    short = int(np.argmin(np.hypot(data.u, data.v).mean(axis=0)))
+    vis = data.vis.copy()
+    vis[:, short] *= 0.8
+    fit = closure.fit_components(closure.replace(data, vis=vis), ncomp=5, min_repeat=0)
+    theta, half = fit["components"], 12.0 * data.resolution
+    assert (theta[:, 0] > 0).all() and (theta[:, 3] < half).all()
+    assert (np.hypot(theta[:, 1] - theta[0, 1], theta[:, 2] - theta[0, 2]) < 1.5 * half).all()

@@ -72,6 +72,13 @@ the channel blocks of the subband through every cell where the antenna's statist
 ``smooth_bins``, stays beyond ``edge_sigma`` (hysteresis thresholding). An antenna flagged over most channel blocks of a subband
 at one time loses the whole subband, and over most subbands all of them (``broadband_fraction``).
 
+Closures
+--------
+The wander of the stations' own gains hides an error of a single baseline in the test above. With ``closures`` the
+station gains are then solved in every cell and what no gain explains is tested too, to a floor of ``closing_floor``
+instead of ``floor`` (:mod:`difmapy.closing`): interference between two stations or in a few channels, a correlator
+fault. It adds to the antenna test and cannot replace it: slewing, a drop or a phase jump of a station closes.
+
 Selections
 ----------
 Cells picked out by hand (:attr:`VisGrid.selected`: a box drawn on a plot) are outliers by definition, whatever
@@ -166,6 +173,11 @@ class OutlierSettings:
         Test the complex departures: the amplitude part as the projection on the reference, and the phase
         (tangential) part, each with its own noise. False: the amplitude part only, as ``|V| - |M|``, for phases
         that cannot be followed even within a scan.
+    closures : bool
+        Also flag what does not close: departures no station gain explains (:mod:`difmapy.closing`). Not with a
+        selection.
+    closing_floor : float
+        Fraction of the amplitude a baseline may depart from closing.
     """
 
     sigma: float = 3.0
@@ -186,15 +198,17 @@ class OutlierSettings:
     max_iterations: int = 10
     align_phases: bool = False
     use_phases: bool = True
+    closures: bool = False
+    closing_floor: float = 0.02
 
     def __post_init__(self) -> None:
         if not self.sigma > 0:
             raise ValueError(f"outliers: sigma must be positive, not {self.sigma}")
         if not 0 < self.edge_sigma <= min(self.sigma, self.antenna_sigma):
             raise ValueError(f"outliers: edge_sigma must be in (0, min(sigma, antenna_sigma)], not {self.edge_sigma}")
-        if min(self.floor, self.scan_floor, self.phase_floor) < 0:
-            raise ValueError(f"outliers: floor, scan_floor and phase_floor must be >= 0, not {self.floor}, "
-                             f"{self.scan_floor}, {self.phase_floor}")
+        if min(self.floor, self.scan_floor, self.phase_floor, self.closing_floor) < 0:
+            raise ValueError(f"outliers: floor, scan_floor, phase_floor and closing_floor must be >= 0, not {self.floor}, "
+                             f"{self.scan_floor}, {self.phase_floor}, {self.closing_floor}")
         if self.baseline_sigma < 0:
             raise ValueError(f"outliers: baseline_sigma must be >= 0 (0 = off), not {self.baseline_sigma}")
         if not self.trend_minutes > 0:
@@ -1177,6 +1191,12 @@ def find_outliers(grid: VisGrid, settings: Optional[OutlierSettings] = None) -> 
             else:
                 scans = True
     result.antenna_flags = _broadband(antenna_flags, has_data, float(settings.broadband_fraction))
+    if settings.closures and grid.selected is None and settings.baseline_sigma > 0:
+        from difmapy.closing import closure_flags
+        antennas, alone = closure_flags(grid, settings, result.antenna_flags, result.baseline_flags)
+        result.antenna_flags |= antennas
+        result.baseline_flags |= alone
+        logger.debug("outliers: the closures add %d antenna and %d baseline cell(s)", int(antennas.sum()), int(alone.sum()))
     if grid.selected is not None:
         selected = grid.selected & (grid.count > 0)
         result.baseline_flags |= selected & ~result.antenna_flags[grid.ant1] & ~result.antenna_flags[grid.ant2]

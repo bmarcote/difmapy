@@ -1493,7 +1493,7 @@ class Observation:
     # calibration
     # ------------------------------------------------------------------
 
-    def closurefit(self, ncomp=5, error_floor=0.01, amp_prior=0.2, amp_drift=0.05, field=0.0, uvmin=0.0, uvmax=0.0, quiet=True, verbose=True, outfile=None):
+    def closurefit(self, ncomp=5, error_floor=0.01, amp_prior=0.2, amp_drift=0.05, field=0.0, min_repeat=12.0, uvmin=0.0, uvmax=0.0, quiet=True, verbose=True, outfile=None):
         """Fit a source model that the station gains cannot have shaped: up to `ncomp` circular Gaussians, with a phase per station and integration and slowly varying station amplitudes solved for, and projected out, at every step (see `difmapy.closure`). It replaces the model; the gains are not applied.
 
         Use it before `selfcal` or `gscale` on a bright source of unknown structure. `modelfit` fits data that carry the gain errors, so its model takes part of them and self-calibration then keeps them; this fit uses what the closure invariants (closure phases and amplitudes, as complex numbers) hold. The total flux density follows the array's a-priori amplitude scale and the position the present phases, as closures hold neither.
@@ -1510,6 +1510,8 @@ class Observation:
             Width of the prior on its departures from that level in time. ``float("inf")``, with the same `amp_prior`, uses the closures alone.
         field : float, default 0.0
             Half-width in mas of the area searched for components; 0 for 12 resolution elements.
+        min_repeat : float, default 12.0
+            A component past the first is kept only if its flux, measured separately in independent parts of the data, repeats: mean over error at least this (see `component_check`). 0 keeps them all.
         uvmin : float, default 0.0
             Use only baselines at UV radii of at least this, in wavelengths.
         uvmax : float, default 0.0
@@ -1524,7 +1526,7 @@ class Observation:
         Returns
         -------
         dict | None
-            With ``quiet=False``: the `components` (as `model` lists them), `rchisq` (per closure, about 1 when the model is right to `error_floor`), `nclosure`, and per station the amplitude `corrections` the data ask for in each IF (1.05: multiply its visibilities by 1.05) and the rms `drift` around them.
+            With ``quiet=False``: the `components` (as `model` lists them), `rchisq` (per closure, about 1 when the model is right to `error_floor`), `nclosure`, per station the amplitude `corrections` the data ask for in each IF (1.05: multiply its visibilities by 1.05) and the rms `drift` around them, and the components `dropped` because they did not repeat (flux, x, y, major, repeat).
 
         Raises
         ------
@@ -1539,7 +1541,8 @@ class Observation:
         if len(data.vis) == 0 or data.nclosure < 1:
             raise ValueError("closurefit: no closures: no integration has enough baselines between unflagged stations")
         data = data.with_floor(float(error_floor))
-        fit = closure.fit_components(data, int(ncomp), float(amp_prior), float(amp_drift), float(field))
+        fit = closure.fit_components(data, int(ncomp), float(amp_prior), float(amp_drift), float(field),
+                                     min_repeat=float(min_repeat))
         theta = fit["components"][np.argsort(-fit["components"][:, 0])]
         dx, dy = closure.position_shift(data, theta)
         self.clrmod()
@@ -1551,13 +1554,118 @@ class Observation:
                "error_floor": float(error_floor),
                "corrections": {name: [float(v) for v in corrections[:, i]] for i, name in enumerate(self.antennas)
                                if np.isfinite(corrections[:, i]).any()},
-               "drift": {name: float(v) for name, v in zip(self.antennas, fit["drift"]) if np.isfinite(v)}}
+               "drift": {name: float(v) for name, v in zip(self.antennas, fit["drift"]) if np.isfinite(v)},
+               "dropped": [{"flux": float(f), "x": float(x + dx), "y": float(y + dy), "major": float(w), "repeat": float(r)}
+                           for f, x, y, w, r in fit["dropped"]]}
         if verbose:
             print(f"closurefit: {len(theta)} component(s), {float(theta[:, 0].sum()):.4g} Jy, reduced chi-squared of the "
                   f"closures {res['rchisq']:.3g} ({res['nclosure']} closures, {100 * error_floor:g}% error floor)")
             for c in self.model:
                 print(f"  {c['flux']:9.4g} Jy at ({c['x']:+.3f}, {c['y']:+.3f}) mas, FWHM {c['major']:.3g} mas")
+            for c in res["dropped"]:
+                print(f"  dropped: {c['flux']:9.4g} Jy at ({c['x']:+.3f}, {c['y']:+.3f}) mas does not repeat between parts of the data")
             print("  station amplitudes: " + ", ".join(f"{k} x{float(np.nanmedian(v)):.2f}" for k, v in res["corrections"].items()))
+        return self._done(res, quiet, outfile)
+
+    def _closure_model_data(self, name, uvmin, uvmax):
+        """The data and the model of the selection as `difmapy.closure` takes them."""
+        from difmapy import closure
+
+        if not self.model:
+            raise ValueError(f"{name}: there is no model to compare with")
+        data = closure.closure_data(self, float(uvmin), float(uvmax))
+        if len(data.vis) == 0 or data.nclosure < 1:
+            raise ValueError(f"{name}: no closures: no integration has enough baselines between unflagged stations")
+        return data, closure.closure_data(self, float(uvmin), float(uvmax), model=True).vis
+
+    def component_check(self, error_floor=0.01, uvmin=0.0, uvmax=0.0, quiet=False, verbose=True, outfile=None):
+        """Whether every model component is in all of the data: its flux measured on its own, with the station gains free, in independent parts (4 blocks of time x 2 halves of the IFs).
+
+        A component of the source has the same flux in each part. One that a model fit put there to describe an error (a station, a baseline, a subband, some minutes) does not, however significant it looks in the whole. The model has to be circular or elliptical Gaussians and points, taken as circular ones.
+
+        Parameters
+        ----------
+        error_floor : float, default 0.01
+            Fraction of each visibility amplitude added in quadrature to its noise.
+        uvmin : float, default 0.0
+            Use only baselines at UV radii of at least this, in wavelengths.
+        uvmax : float, default 0.0
+            Use only baselines at UV radii up to this, in wavelengths; 0 means no limit.
+        quiet : bool, default False
+            Return None instead of the result.
+        verbose : bool, default True
+            Print one line per component.
+        outfile : str | None, default None
+            Also write the result to this file as JSON.
+
+        Returns
+        -------
+        list of dict | None
+            Per component, in the order of `model`: `flux`, `x`, `y`, `major`, the fluxes in the `parts` [Jy], their `mean`, its `error` from their scatter, and `repeat`: mean / error. Below about 12 a component is doubtful: on six calibrators observed with the EVN, the ones that VLBA images do not have reached 4 to 11, those they confirm 10 to 130.
+
+        Raises
+        ------
+        ValueError
+            If there is no model, or no integration has three baselines between unflagged stations.
+        """
+        from difmapy import closure
+
+        data, _ = self._closure_model_data("component_check", uvmin, uvmax)
+        theta = np.array([[c["flux"], c["x"], c["y"], max(c["major"] * float(np.sqrt(c.get("ratio") or 1.0)), closure.MIN_WIDTH)]
+                          for c in self.model], float)
+        found = closure.component_repeats(data.with_floor(float(error_floor)), theta)
+        res = [{"flux": float(c["flux"]), "x": float(c["x"]), "y": float(c["y"]), "major": float(c["major"]),
+                "parts": [float(v) for v in found["parts"][i]], "mean": float(found["mean"][i]),
+                "error": float(found["error"][i]), "repeat": float(found["repeat"][i])} for i, c in enumerate(self.model)]
+        if verbose:
+            print("component_check: flux of every component in independent parts of the data [mJy]")
+            for c in res:
+                print(f"  {1e3 * c['flux']:9.4g} at ({c['x']:+.2f}, {c['y']:+.2f}) mas: "
+                      + " ".join(f"{1e3 * v:.4g}" for v in c["parts"]) + f" -> {c['repeat']:.1f} sigma")
+        return self._done(res, quiet, outfile)
+
+    def station_variations(self, interval=20.0, uvmin=0.0, uvmax=0.0, quiet=False, verbose=True, outfile=None):
+        """How much the phase and amplitude of every station still move within each scan, against the model.
+
+        One self-calibration solution per scan leaves these behind, and neither the closures nor the image rms say so: a station whose phase wanders by tens of degrees in minutes (weather, the ionosphere at low elevation, a maser) puts stripes across the image. Solve for them with ``selfcal(solint="1min")`` where the source is bright enough.
+
+        Parameters
+        ----------
+        interval : float, default 20.0
+            Seconds averaged into each value.
+        uvmin : float, default 0.0
+            Use only baselines at UV radii of at least this, in wavelengths.
+        uvmax : float, default 0.0
+            Use only baselines at UV radii up to this, in wavelengths; 0 means no limit.
+        quiet : bool, default False
+            Return None instead of the result.
+        verbose : bool, default True
+            Print the worst scan of every station.
+        outfile : str | None, default None
+            Also write the result to this file as JSON.
+
+        Returns
+        -------
+        list of dict | None
+            Per scan and station: `station`, `start` and `stop` (seconds, as `scans()` gives them), `bins`, `phase_rms` and `phase_range` (highest - lowest) around the mean of the scan [deg], relative to the median station, `phase_error` (thermal, one value) and `amp_rms` (relative).
+
+        Raises
+        ------
+        ValueError
+            If there is no model, or no integration has three baselines between unflagged stations.
+        """
+        from difmapy import closure
+
+        data, model = self._closure_model_data("station_variations", uvmin, uvmax)
+        res = closure.station_variations(data, model, float(interval))
+        if verbose:
+            worst = {}
+            for r in res:
+                if r["phase_rms"] > worst.get(r["station"], {"phase_rms": -1.0})["phase_rms"]:
+                    worst[r["station"]] = r
+            print("station_variations: phases within the scans, the worst scan of each station")
+            for name, r in sorted(worst.items(), key=lambda x: -x[1]["phase_rms"]):
+                print(f"  {name:<4} {r['phase_rms']:5.1f} deg rms, {r['phase_range']:5.0f} deg range, amplitude {100 * r['amp_rms']:.1f}%")
         return self._done(res, quiet, outfile)
 
     def closure_stats(self, error_floor=0.01, uvmin=0.0, uvmax=0.0, quiet=False, verbose=True, outfile=None):
@@ -1592,12 +1700,7 @@ class Observation:
         """
         from difmapy import closure
 
-        if not self.model:
-            raise ValueError("closure_stats: there is no model to compare with")
-        data = closure.closure_data(self, float(uvmin), float(uvmax))
-        if len(data.vis) == 0 or data.nclosure < 1:
-            raise ValueError("closure_stats: no closures: no integration has enough baselines between unflagged stations")
-        model = closure.closure_data(self, float(uvmin), float(uvmax), model=True).vis
+        data, model = self._closure_model_data("closure_stats", uvmin, uvmax)
         stats = closure.closure_chisq(data.with_floor(float(error_floor)), model)
         names = self.antennas
         res = {"rchisq": stats["chisq"] / stats["nclosure"], "chisq": stats["chisq"], "nclosure": stats["nclosure"],
@@ -2744,7 +2847,7 @@ class Observation:
         baseline_sigma : float, default 5.0
             Departure flagged on its own baseline when no antenna explains it; 0 never flags a baseline alone.
         settings : dict | None, default None
-            Further settings of `difmapy.outliers.OutlierSettings` (``edge_sigma``, ``floor``, ``phase_floor``, ``trend_minutes``, ...). Without ``edge_sigma`` the default (1.5) is used, or `sigma` or `antenna_sigma` when one is lower.
+            Further settings of `difmapy.outliers.OutlierSettings` (``edge_sigma``, ``floor``, ``phase_floor``, ``trend_minutes``, ...). ``closures=True`` also flags what no station gain explains, down to a few per cent on a single baseline of a bright source. Without ``edge_sigma`` the default (1.5) is used, or `sigma` or `antenna_sigma` when one is lower.
         quiet : bool, default True
             Return None. ``False`` returns the summary dict.
         verbose : bool, default True

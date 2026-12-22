@@ -224,6 +224,40 @@ visibility); well above it the structure is still missing something, or a
 baseline has an error of its own, which it names. No self-calibration
 removes that one.
 
+### Is every component real?
+
+A fit puts components wherever they lower chi-squared, also to describe an
+error. `component_check` measures the flux of each on its own, with the
+station gains free, in independent parts of the data (four blocks of time,
+two halves of the IFs):
+
+```python
+obs.component_check()
+# component_check: flux of every component in independent parts of the data [mJy]
+#      29.9 at (-2.00, +7.70) mas: 30.5 27.8 28.9 29.2 24.4 28.3 20.6 22.7 -> 19.5 sigma
+#       5.7 at (+8.70, +1.00) mas: 5.5 6 4 6.7 2.1 2.7 -0.3 5 -> 6.5 sigma
+```
+
+The first is in all of the data, the second is not. `closurefit` leaves out
+components below 12 sigma (`min_repeat`) and lists them under `dropped`: on
+six calibrators, the components that VLBA images do not show reached 4 to 11
+sigma, and one faint real one was lost with them.
+The check says nothing about how compact a component is: a smooth jet
+fitted with Gaussians also repeats.
+
+### Do the stations hold still within the scans?
+
+```python
+obs.station_variations()
+# station_variations: phases within the scans, the worst scan of each station
+#   HH    15.1 deg rms,    48 deg range, amplitude 1.0%
+```
+
+A solution per scan leaves faster changes behind (weather, the ionosphere
+at low elevation, a maser). They close, so `closure_stats` does not see
+them, and they put stripes across the image. Where the source is bright,
+follow them with a shorter `solint`.
+
 `closure_invariants` returns the numbers themselves, the closure phases
 and amplitudes of every triangle as one complex number each
 ([Thyagarajan et al. 2022](https://arxiv.org/abs/2108.11399)).
