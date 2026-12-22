@@ -1493,7 +1493,7 @@ class Observation:
     # calibration
     # ------------------------------------------------------------------
 
-    def closurefit(self, ncomp=5, error_floor=0.01, amp_prior=0.2, amp_drift=0.05, field=0.0, min_repeat=12.0, uvmin=0.0, uvmax=0.0, quiet=True, verbose=True, outfile=None):
+    def closurefit(self, ncomp=5, error_floor=0.01, amp_prior=0.2, amp_drift=0.05, field=0.0, min_repeat=15.0, uvmin=0.0, uvmax=0.0, quiet=True, verbose=True, outfile=None):
         """Fit a source model that the station gains cannot have shaped: up to `ncomp` circular Gaussians, with a phase per station and integration and slowly varying station amplitudes solved for, and projected out, at every step (see `difmapy.closure`). It replaces the model; the gains are not applied.
 
         Use it before `selfcal` or `gscale` on a bright source of unknown structure. `modelfit` fits data that carry the gain errors, so its model takes part of them and self-calibration then keeps them; this fit uses what the closure invariants (closure phases and amplitudes, as complex numbers) hold. The total flux density follows the array's a-priori amplitude scale and the position the present phases, as closures hold neither.
@@ -1510,7 +1510,7 @@ class Observation:
             Width of the prior on its departures from that level in time. ``float("inf")``, with the same `amp_prior`, uses the closures alone.
         field : float, default 0.0
             Half-width in mas of the area searched for components; 0 for 12 resolution elements.
-        min_repeat : float, default 12.0
+        min_repeat : float, default 15.0
             A component past the first is kept only if its flux, measured separately in independent parts of the data, repeats: mean over error at least this (see `component_check`). 0 keeps them all.
         uvmin : float, default 0.0
             Use only baselines at UV radii of at least this, in wavelengths.
@@ -1601,7 +1601,7 @@ class Observation:
         Returns
         -------
         list of dict | None
-            Per component, in the order of `model`: `flux`, `x`, `y`, `major`, the fluxes in the `parts` [Jy], their `mean`, its `error` from their scatter, and `repeat`: mean / error. Below about 12 a component is doubtful: on six calibrators observed with the EVN, the ones that VLBA images do not have reached 4 to 11, those they confirm 10 to 130.
+            Per component, in the order of `model`: `flux`, `x`, `y`, `major`, the fluxes in the `parts` [Jy], their `mean`, its `error` from their scatter, and `repeat`: mean / error. Below about 15 a component is doubtful: on six calibrators observed with the EVN, the ones that VLBA images do not have reached 4 to 13, those they confirm 18 to 300, but for one faint one at 10.
 
         Raises
         ------

@@ -166,5 +166,6 @@ def test_components_are_emission_inside_the_field():
     vis[:, short] *= 0.8
     fit = closure.fit_components(closure.replace(data, vis=vis), ncomp=5, min_repeat=0)
     theta, half = fit["components"], 12.0 * data.resolution
-    assert (theta[:, 0] > 0).all() and (theta[:, 3] < half).all()
-    assert (np.hypot(theta[:, 1] - theta[0, 1], theta[:, 2] - theta[0, 2]) < 1.5 * half).all()
+    assert (theta[:, 0] > 0).all() and (theta[:, 3] < closure.MAX_WIDTH * half).all()
+    away = np.hypot(theta[:, 1] - theta[0, 1], theta[:, 2] - theta[0, 2])
+    assert (away < closure.MAX_DISTANCE * half).all()

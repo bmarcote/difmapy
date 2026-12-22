@@ -36,6 +36,10 @@ MIN_WIDTH = 1e-3
 COLD_ITERATIONS, WARM_ITERATIONS = 16, 3
 #: Integrations x IFs on which new components are searched (evenly spread; the fits kept use all of them).
 SEARCH_UNITS = 200
+#: A component may end up this many times the half-width searched away from the first one, and be this many times as wide
+#: (3C395: jet emission 74 mas out and 44 mas wide with 43 searched). Beyond, only an error of the shortest baselines asks
+#: for it (4C 39.25: 0.2 Jy, 450 mas out and 136 mas wide).
+MAX_DISTANCE, MAX_WIDTH = 2.5, 1.5
 #: Parts of the data the components are compared between: blocks of time x halves of the IFs.
 TIME_BLOCKS, IF_HALVES = 4, 2
 #: Gap [s] between two integrations that starts another scan, for `station_variations`.
@@ -412,7 +416,7 @@ def component_repeats(data: ClosureData, theta: np.ndarray, amp_prior: float = 0
 
 def fit_components(data: ClosureData, ncomp: int = 5, amp_prior: float = 0.2, amp_drift: float = 0.05,
                    field: float = 0.0, seeds: int = 4, swaps: int = 2, starts: Optional[tuple] = None,
-                   min_repeat: float = 12.0) -> dict:
+                   min_repeat: float = 15.0) -> dict:
     """Up to `ncomp` circular Gaussians fitted with the station gains eliminated; see the module text.
 
     A component is kept when chi-squared (scaled to one per closure) drops by twice what the Bayesian information
@@ -431,20 +435,25 @@ def fit_components(data: ClosureData, ncomp: int = 5, amp_prior: float = 0.2, am
     start = 1.2 * float(np.median(np.abs(data.vis[data.weight > 0])))
 
     def physical(theta):
-        """Emission, inside the area searched, and none of it so wide that only the shortest baselines see it."""
+        """Emission, within `MAX_DISTANCE` and `MAX_WIDTH` of the area searched."""
         away = np.hypot(theta[:, 1] - theta[0, 1], theta[:, 2] - theta[0, 2])
-        return bool((theta[:, 0] > 0).all() and (away < 1.5 * half).all() and (theta[:, 3] < half).all())
+        return bool((theta[:, 0] > 0).all() and (away < MAX_DISTANCE * half).all()
+                    and (theta[:, 3] < MAX_WIDTH * half).all())
 
     def add(theta, gains):
         """The best fit with one more component, on some of the units, then on all."""
         near = gains.copy(some)
         tries = [_fit(few, np.vstack([theta, [f, x, y, w * res]]), near, niter=5)
                  for f, x, y in _seeds(*_search(few, theta, near, half, 0.5 * res), seeds) for w in (0.1, 0.8)]
-        if not tries:
-            return None
-        # A few steps tell the promising starts from the rest: only the best two are followed to the end.
-        followed = [_fit(few, t[0], t[2], niter=25) for t in sorted(tries, key=lambda t: t[1])[:2]]
-        followed = [t for t in followed if physical(t[0])]
+        # A few steps tell the promising starts from the rest: only the best two are followed to the end, or the next
+        # ones when those leave for a negative flux or the edge of the field.
+        followed = []
+        for trial in sorted((t for t in tries if physical(t[0])), key=lambda t: t[1]):
+            end = _fit(few, trial[0], trial[2], niter=25)
+            if physical(end[0]):
+                followed.append(end)
+                if len(followed) == 2:
+                    break
         if not followed:
             return None
         best = min(followed, key=lambda t: t[1])

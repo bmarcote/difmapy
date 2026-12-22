@@ -239,8 +239,8 @@ obs.component_check()
 ```
 
 The first is in all of the data, the second is not. `closurefit` leaves out
-components below 12 sigma (`min_repeat`) and lists them under `dropped`: on
-six calibrators, the components that VLBA images do not show reached 4 to 11
+components below 15 sigma (`min_repeat`) and lists them under `dropped`: on
+six calibrators, the components that VLBA images do not show reached 4 to 13
 sigma, and one faint real one was lost with them.
 The check says nothing about how compact a component is: a smooth jet
 fitted with Gaussians also repeats.
