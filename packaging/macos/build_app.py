@@ -9,7 +9,7 @@ The app is a SwiftUI program (``app/*.swift``): its window, toolbar, menus, insp
 
 ``--dev`` builds ``dist/difmapy-dev.app`` instead: the same executable, but running this checkout with the Python running this script (its venv, difmapy installed editable) rather than a bundled copy - seconds to rebuild, for working on the app; it runs on this Mac only.
 
-On first open the app offers to link ``/usr/local/bin/difmapy`` to the command inside it (``difmapy.app_main``), so the Terminal session runs on the same Python.
+When it is opened and there is no such command yet, the app offers to link ``/usr/local/bin/difmapy`` to the command inside it (``difmapy.app_main``), so the Terminal session runs on the same Python.
 
 Signing: ad hoc by default, which runs on this Mac; a Mac that downloads the disk image will refuse it (Gatekeeper) until it is signed with a Developer ID certificate (``--sign``) and notarized (``--notarize``, a ``notarytool`` keychain profile).
 """
@@ -21,6 +21,7 @@ import json
 import os
 import platform
 import plistlib
+import shlex
 import shutil
 import subprocess
 import sys
@@ -122,15 +123,15 @@ def build_executable(contents: Path, python: Path, rpath: str, min_macos=APP_MIN
     return out
 
 
-def write_command(contents: Path):
-    """``Contents/Resources/bin/difmapy``: the Terminal command the app links into /usr/local/bin."""
+def write_command(contents: Path, python: str | None = None):
+    """``Contents/Resources/bin/difmapy``: the Terminal command the app links into /usr/local/bin. It runs the Python inside the app, or `python` (the development build)."""
     path = contents / "Resources" / "bin" / "difmapy"
     path.parent.mkdir(parents=True)
-    path.write_text("""#!/bin/sh
-# difmapy's Terminal command, run with the Python inside difmapy.app.
-# (Linked from /usr/local/bin by the app on its first launch.)
-here="$(cd "$(dirname "$(readlink -f "$0")")" && pwd)"
-exec "$here/../python/bin/python3" -m difmapy.cli "$@"
+    here = 'here="$(cd "$(dirname "$(readlink -f "$0")")" && pwd)"\n'
+    path.write_text(f"""#!/bin/sh
+# difmapy's Terminal command, run with the Python of difmapy.app.
+# (Linked from /usr/local/bin by the app, which asks when it is first opened.)
+{'' if python else here}exec {shlex.quote(python) if python else '"$here/../python/bin/python3"'} -m difmapy.cli "$@"
 """)
     path.chmod(0o755)
     return path
@@ -247,6 +248,7 @@ def build_dev(out: Path, version: str, selftest=False) -> Path:
     (contents / "Resources" / "python-dev.json").write_text(json.dumps({
         "home": str(base), "executable": sys.executable,
         "site": [sysconfig.get_paths()["purelib"]]}, indent=1))
+    write_command(contents, python=sys.executable)
     icon_keys = compile_icon(contents / "Resources")
     if not icon_keys:
         make_icon(contents / "Resources" / "difmapy.icns")
@@ -257,6 +259,7 @@ def build_dev(out: Path, version: str, selftest=False) -> Path:
         env = dict(os.environ, DIFMAPY_APP_SELFTEST="4")
         env.pop("QT_QPA_PLATFORM", None)
         run([contents / "MacOS" / "difmapy"], env=env, timeout=120)
+        run([contents / "Resources" / "bin" / "difmapy", "--version"])
     return app
 
 

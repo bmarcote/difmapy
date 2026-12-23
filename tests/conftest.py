@@ -2,9 +2,14 @@
 point source of known flux and position, with known gain corruptions
 optionally applied."""
 
+import os
+
 import numpy as np
 import pytest
 from astropy.io import fits
+
+# No plot of a test on the screen, whichever file runs first.
+os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
 C = 299792458.0
 MAS = np.pi / (180.0 * 3600.0 * 1000.0)

@@ -1,6 +1,6 @@
 """The dashboard: every view of a session in one window, kept in step.
 
-Four panels: the time and frequency views of the visibilities (vplot, tplot, possm) top left, the uv-distance views and the gain corrections (radplot, projplot, corplot) top right, the map (mapplot) bottom left, and the controls bottom right - loading a file, the calibration commands and the smart flagger, the UV range, the taper and the map size; an output tab that shows everything the session prints, with buttons to save its products; and a Python tab, an interactive session on the observation shown (`difmapy.plots.console`). The button at the right of a panel's tabs gives it the whole window, and gives the window back.
+It is laid out as the window of the macOS app is (``packaging/macos/app``). Four panels: the time and frequency views of the visibilities (vplot, tplot, possm) top left, the uv-distance views and the gain corrections (radplot, projplot, corplot) top right, the map (mapplot) bottom left, and bottom right what the session prints or an interactive Python session on the observation shown (`difmapy.plots.console`). The button at the right of a panel's tabs gives it the whole window, and gives the window back. All the commands and their options are in a sidebar at the right: loading a file, the calibration, the smart flagger, the UV range, the taper and the map size. The bar at the top opens a file and saves the products of the session.
 
 The plots are the ordinary plot windows, embedded: they keep their keys, flagging and status lines. Whatever changes the data, the model or the imaging - a flag edit, a CLEAN, the controls, a command typed in the Python tab or at the prompt - reloads the plots it leaves out of date, as ``r`` would; one in a tab that is not shown is reloaded when it next is.
 """
@@ -17,6 +17,7 @@ from difmapy import commands
 from difmapy.commands import BAYES_MODELS, SAVERS, Tee, UserError
 from difmapy.plots import macglass, style
 from difmapy.plots.base import PlotWindow, run_if_needed
+from difmapy.plots.sidebar import Sidebar, heading
 
 __all__ = ["Dashboard", "dashboard"]
 
@@ -34,27 +35,25 @@ def _plot_factories():
         "uv": (("radplot", lambda o: RadPlot(o)),
                ("projplot", lambda o: RadPlot(o, projection_deg=0.0)),
                ("corplot", lambda o: CorPlot(o))),
-        # The UV range and taper are set in the Main tab, so the map goes without its own copy of those fields.
+        # The UV range and taper are set in the sidebar, so the map goes without its own copy of those fields.
         "map": (("mapplot", lambda o: MapPlot(o, uv_controls=False)),),
     }
 
 
 class _PlotPanel(QtWidgets.QTabWidget):
-    """One panel of the dashboard: a tab per plot, each built the first time it is shown."""
+    """One panel of the dashboard: a tab per plot, each built the first time it is shown. `empty` makes what is there without data (a widget)."""
 
-    def __init__(self, dash, specs):
+    def __init__(self, dash, specs, empty=None):
         super().__init__()
         self.dash = dash
         self.specs = list(specs)
+        self.empty = empty or (lambda: heading("No data", "empty"))
         #: tab index -> the embedded plot, once built
         self.plots: dict[int, PlotWindow] = {}
         #: tab index -> the data for which its plot could not be built
         self._failed: dict = {}
         #: Out of sight (another panel has the window): it catches up when it is back.
         self.paused = False
-        # Native tabs (a segmented control) in the macOS app; the flat
-        # document-mode bar, which the web style underlines, elsewhere.
-        self.setDocumentMode(not style.native_controls())
         for label, _ in self.specs:
             page = QtWidgets.QWidget()
             lay = QtWidgets.QVBoxLayout(page)
@@ -77,25 +76,25 @@ class _PlotPanel(QtWidgets.QTabWidget):
         obs = self.dash.obs
         return None if obs is None else (id(obs), obs._core.revision)
 
-    def _note(self, index, text):
-        """Say in tab `index` why there is no plot, and leave it at that until the data change."""
-        note = QtWidgets.QLabel(text)
-        note.setWordWrap(True)
-        note.setAlignment(QtCore.Qt.AlignmentFlag.AlignCenter)
+    def _note(self, index, note):
+        """Put `note` in tab `index` where there is no plot, and leave it at that until the data change."""
+        if isinstance(note, QtWidgets.QLabel):
+            note.setWordWrap(True)
+            note.setAlignment(QtCore.Qt.AlignmentFlag.AlignCenter)
         self._put(index, note)
         self._failed[index] = self._data()
 
     def _build(self, index):
         """Build the plot of tab `index` for the dashboard's observation (or a note asking for one)."""
         if self.dash.obs is None:
-            self._note(index, "No data loaded: choose a file in the Main tab.")
+            self._note(index, self.empty())
             return
         label, make = self.specs[index]
         try:
             plot = make(self.dash.obs)
         except Exception as exc:  # e.g. corplot before any calibration
             print(f"dashboard: {label} could not be drawn: {exc}")
-            self._note(index, f"{label}: {exc}")
+            self._note(index, heading(f"{label}: {exc}", "empty"))
             return
         plot.embedded = True
         plot.on_change = self.dash._changed_in
@@ -141,7 +140,7 @@ class _PlotPanel(QtWidgets.QTabWidget):
 class Dashboard(PlotWindow):
     """Every view of a session in one window, kept in step (see the module docstring).
 
-    `obs` may be None: the plots then wait for a file to be loaded, from the Main or the Python tab. `on_load` is called with each observation loaded. `namespace` is the dict of names the Python tab works on - the ``difmapy`` prompt gives its own - or None for one of its own: `obs` and difmap's commands, bound to it.
+    `obs` may be None: the plots then wait for a file to be loaded, from the window or in its Python tab. `on_load` is called with each observation loaded. `namespace` is the dict of names the Python tab works on - the ``difmapy`` prompt gives its own - or None for one of its own: `obs` and difmap's commands, bound to it.
     """
 
     DEFAULT_SIZE = (1850, 1150)
@@ -159,51 +158,72 @@ class Dashboard(PlotWindow):
         factories = _plot_factories()
         self.time_panel = _PlotPanel(self, factories["time"])
         self.uv_panel = _PlotPanel(self, factories["uv"])
-        self.map_panel = _PlotPanel(self, factories["map"])
+        self.map_panel = _PlotPanel(self, factories["map"], empty=self._welcome)
         self.panels = (self.time_panel, self.uv_panel, self.map_panel)
-
-        self.tabs = QtWidgets.QTabWidget()
-        self.tabs.setObjectName("dashboardControls")
-        self.tabs.setDocumentMode(not style.native_controls())
-        self.tabs.addTab(self._make_main(), "Main")
-        self.tabs.addTab(self._make_output(), "Output")
+        self.output = QtWidgets.QPlainTextEdit()
+        self.output.setObjectName("output")
+        self.output.setReadOnly(True)
+        self.output.setFrameShape(QtWidgets.QFrame.Shape.NoFrame)
+        self.output.document().setDocumentMargin(10)
+        self.output.setFont(QtGui.QFontDatabase.systemFont(QtGui.QFontDatabase.SystemFont.FixedFont))
         self.python_page = QtWidgets.QWidget()
-        self.python_page.setObjectName("controlsPage")
+        self.tabs = QtWidgets.QTabWidget()
+        self.tabs.addTab(self.output, "Output")
         self.tabs.addTab(self.python_page, "Python")
         self.tabs.currentChanged.connect(lambda _index: self._tab_shown())
-        self.apply_style()
+        self.sidebar = self._make_sidebar()
 
-        top = QtWidgets.QSplitter(QtCore.Qt.Orientation.Horizontal)
-        top.addWidget(self.time_panel)
-        top.addWidget(self.uv_panel)
-        bottom = QtWidgets.QSplitter(QtCore.Qt.Orientation.Horizontal)
-        bottom.addWidget(self.map_panel)
-        bottom.addWidget(self.tabs)
-        rows = QtWidgets.QSplitter(QtCore.Qt.Orientation.Vertical)
-        rows.addWidget(top)
-        rows.addWidget(bottom)
+        def split(orientation, *widgets):
+            splitter = QtWidgets.QSplitter(getattr(QtCore.Qt.Orientation, orientation))
+            splitter.setChildrenCollapsible(False)
+            for widget in widgets:
+                splitter.addWidget(widget)
+            return splitter
+
+        top = split("Horizontal", self.time_panel, self.uv_panel)
+        bottom = split("Horizontal", self.map_panel, self.tabs)
+        rows = split("Vertical", top, bottom)
         self._splitters = (rows, top, bottom)
-        for s in self._splitters:
-            s.setChildrenCollapsible(False)
-        self.setCentralWidget(rows)
-        w, h = self.width(), self.height()
-        top.setSizes([w // 2, w // 2])
-        bottom.setSizes([w // 2, w // 2])
-        rows.setSizes([h // 2, h // 2])
+        window = split("Horizontal", rows, self.sidebar)
+        window.setStretchFactor(0, 1)
+        self.sidebar.setMinimumWidth(300)
+        self.sidebar.setMaximumWidth(500)
+        central = QtWidgets.QWidget()
+        lay = QtWidgets.QVBoxLayout(central)
+        lay.setContentsMargins(0, 0, 0, 0)
+        lay.setSpacing(0)
+        lay.addWidget(self._make_toolbar())
+        lay.addWidget(window, 1)
+        self.setCentralWidget(central)
+        window.setSizes([self.width() - 360, 360])
+        for splitter in self._splitters:
+            splitter.setSizes([10000, 10000])
 
-        #: The panel that has the whole window, or None, and the sizes to give back.
+        #: The panel that has the whole window, or None, and what to go back to: the sizes, and the sidebar or not.
         self.expanded = None
-        self._sizes = None
+        self._before = None
         self.expand_buttons = {}
+        self.clear_button = _tool_button("clear", "clear the output", self.output.clear)
         for tabs in (*self.panels, self.tabs):
-            button = QtWidgets.QToolButton()
-            button.setObjectName("expand")  # its picture is in the style sheet
+            button = _tool_button("expand", "give this panel the whole window, or go back to all four "
+                                            "(F11; Esc goes back)")
             button.setCheckable(True)
-            button.setFocusPolicy(QtCore.Qt.FocusPolicy.NoFocus)
-            button.setToolTip("give this panel the whole window, or go back to all four (F11; Esc goes back)")
             button.clicked.connect(lambda _on, t=tabs: self.expand(None if self.expanded is t else t))
-            tabs.setCornerWidget(button)
             self.expand_buttons[tabs] = button
+            corner = QtWidgets.QWidget()
+            lay = QtWidgets.QHBoxLayout(corner)
+            lay.setContentsMargins(0, 0, 8, 7)
+            lay.setSpacing(4)
+            if tabs is self.tabs:
+                lay.addWidget(self.clear_button)
+            lay.addWidget(button)
+            tabs.setCornerWidget(corner)
+        for keys, slot in (("Ctrl+O", self._open), ("Ctrl+R", self.reload),
+                           *((f"Ctrl+Alt+{i + 1}", functools.partial(self._toggle, tabs))
+                             for i, tabs in enumerate(self.expand_buttons))):
+            QtGui.QShortcut(QtGui.QKeySequence(keys), self, slot)
+        self.setAcceptDrops(True)
+        self.apply_style()
 
         # Everything the session prints also goes to the output tab -
         # commands typed at the prompt as well as the dashboard's own.
@@ -221,6 +241,7 @@ class Dashboard(PlotWindow):
         self.destroyed.connect(functools.partial(_stop_listening, self._listener))
 
         self._set_title()
+        self._sync_controls()
         self.sync()
         self.statusBar().showMessage(
             "the panels follow each other: flag, clean or fit in one and the rest reload | "
@@ -228,230 +249,172 @@ class Dashboard(PlotWindow):
 
     # ---- the controls -------------------------------------------------
 
-    def _make_main(self):
-        """The Main tab: cards of controls, each action's options under its button."""
-        page = QtWidgets.QWidget()
-        page.setObjectName("controlsPage")
-        scroll = QtWidgets.QScrollArea()
-        scroll.setObjectName("controlsScroll")
-        scroll.setWidgetResizable(True)
-        scroll.setFrameShape(QtWidgets.QFrame.Shape.NoFrame)
-        body = QtWidgets.QWidget()
-        body.setObjectName("controlsBody")
-        col = QtWidgets.QVBoxLayout(body)
-        col.setContentsMargins(14, 10, 14, 14)
-        col.setSpacing(10)
+    def _make_toolbar(self):
+        """The bar at the top: open a file, what is open, save its products, and the sidebar's button."""
+        bar = QtWidgets.QFrame()
+        bar.setObjectName("toolbar")
+        lay = QtWidgets.QHBoxLayout(bar)
+        lay.setContentsMargins(10, 6, 10, 6)
+        lay.setSpacing(6)
+        self.open_button = _tool_button("open", "open a UVFITS file or a Measurement Set (Ctrl+O)", self._open, "Open")
+        lay.addWidget(self.open_button)
+        names = QtWidgets.QVBoxLayout()
+        names.setContentsMargins(10, 0, 0, 0)
+        names.setSpacing(0)
+        names.addWidget(heading("difmapy", "windowTitle"))
+        self.subtitle = heading("", "hint")
+        names.addWidget(self.subtitle)
+        lay.addLayout(names)
+        lay.addStretch(1)
+        self.reload_button = _tool_button("reload", "read the data again in every panel (Ctrl+R)", self.reload)
+        lay.addWidget(self.reload_button)
+        self.save_button = _tool_button("save", "save a product of the session", text="Save")
+        self.save_menu = QtWidgets.QMenu(self.save_button)
+        for kind, (label, *_) in SAVERS.items():
+            self.save_menu.addAction(f"{label}\u2026", functools.partial(self.save_file, kind))
+        self.save_button.setMenu(self.save_menu)
+        self.save_button.setPopupMode(QtWidgets.QToolButton.ToolButtonPopupMode.InstantPopup)
+        lay.addWidget(self.save_button)
+        self.sidebar_button = _tool_button("sidebar", "show or hide the commands")
+        self.sidebar_button.setCheckable(True)
+        self.sidebar_button.setChecked(True)
+        self.sidebar_button.toggled.connect(self.sidebar.setVisible)
+        lay.addWidget(self.sidebar_button)
+        return bar
 
-        # -- data --
-        col.addWidget(_section("DATA"))
-        data, lay = _card()
-        row = QtWidgets.QHBoxLayout()
-        self.file_button = QtWidgets.QPushButton("File\u2026")
-        self.file_button.setObjectName("action")
-        self.file_button.setToolTip("choose a UVFITS file, or a Measurement Set (a folder ending in .ms)")
-        self.file_button.clicked.connect(lambda: self._browse())
-        row.addWidget(self.file_button)
-        self.file_edit = QtWidgets.QLineEdit()
-        self.file_edit.setPlaceholderText("a UVFITS file or a Measurement Set")
+    def _make_sidebar(self):
+        """The commands and their options, in the groups, the order and the words of the macOS app's inspector."""
+        bar = Sidebar("Commands")
+
+        data = bar.group("Data")
+        choose = QtWidgets.QPushButton("Choose\u2026")
+        choose.setToolTip("choose a UVFITS file, or a Measurement Set (a folder ending in .ms)")
+        choose.setAutoDefault(False)
+        choose.clicked.connect(lambda: self._browse())
+        self.file_edit = data.field("File", "None", "a UVFITS file or a Measurement Set", self.load, choose)
+        self.file_edit.textChanged.connect(lambda text: self.load_button.setEnabled(bool(text.strip())))
+        self.timeavg_edit = data.field("Time average", "none (10s, 2min)", "average in time while loading", self.load)
+        self.freqavg_edit = data.field("Frequency average", "none (channels, all)",
+                                       'average so many channels while loading, or "all" of each IF', self.load)
+        self.load_button = data.button("Load", self.load)
+        self.about = {"observation": data.value("Observation"), "model": data.value("Model")}
         if self.obs is not None and self.obs.path:
             self.file_edit.setText(os.fspath(self.obs.path))
-        row.addWidget(self.file_edit, 1)
-        lay.addLayout(row)
-        row = QtWidgets.QHBoxLayout()
-        self.timeavg_edit = QtWidgets.QLineEdit()
-        self.timeavg_edit.setPlaceholderText("none (e.g. 10s, 2min)")
-        self.freqavg_edit = QtWidgets.QLineEdit()
-        self.freqavg_edit.setPlaceholderText('none (channels, or "all")')
-        row.addLayout(_labelled("Time average", self.timeavg_edit), 1)
-        row.addLayout(_labelled("Frequency average", self.freqavg_edit), 1)
-        self.load_button = QtWidgets.QPushButton("Load")
-        self.load_button.setObjectName("primary")
-        self.load_button.setDefault(True)
-        if style.native_controls():
-            self.file_button.setDefault(True)
-            self.file_button.setAutoDefault(False)
-        self.load_button.clicked.connect(lambda: self.load())
-        row.addWidget(self.load_button, 0, QtCore.Qt.AlignmentFlag.AlignBottom)
-        lay.addLayout(row)
-        col.addWidget(data)
+        self.load_button.setEnabled(bool(self.file_edit.text()))
 
-        # -- calibration and flagging: one card per command, its options under it --
-        col.addWidget(_section("CALIBRATION AND FLAGGING"))
-        cal = QtWidgets.QHBoxLayout()
-        cal.setSpacing(10)
-        card, lay, self.selfcal_button = _action_card("Selfcal", self.run_selfcal)
-        self.phase_check = QtWidgets.QCheckBox("Phase")
-        self.phase_check.setChecked(True)
-        self.amp_check = QtWidgets.QCheckBox("Amplitude")
-        checks = QtWidgets.QHBoxLayout()
-        checks.addWidget(self.phase_check)
-        checks.addWidget(self.amp_check)
-        checks.addStretch(1)
-        lay.addLayout(checks)
+        cal = self.selfcal_group = bar.group("Self-calibration",
+                                             "Needs a model: CLEAN (c) or fit (m, f) one in the map.")
+        self.phase_check = cal.switch("Phase", True)
+        self.amp_check = cal.switch("Amplitude")
         # selfcal(converge=True): alternate with modelfit until the fit
         # stops improving. It needs a model with free parameters; with
         # CLEAN components alone, one selfcal round is run instead.
-        self.converge_check = QtWidgets.QCheckBox("Converge with modelfit")
-        self.converge_check.setChecked(True)
-        self.converge_check.setToolTip(
+        self.converge_check = cal.switch(
+            "Converge with modelfit", True,
             "alternate selfcal and modelfit until the model-data fit stops improving "
             "(needs fitted components; a CLEAN-only model gets one selfcal round)")
-        checks = QtWidgets.QHBoxLayout()
-        checks.addWidget(self.converge_check)
-        checks.addStretch(1)
-        lay.addLayout(checks)
-        self.solint_edit = QtWidgets.QLineEdit()
-        self.solint_edit.setPlaceholderText('per integration ("30s", "scan")')
-        lay.addLayout(_labelled("Solution interval", self.solint_edit))
-        lay.addStretch(1)
-        cal.addWidget(card, 1)
-        # Gscale; with Bayes ticked, the Bayesian gscale over the source models ticked under it.
-        card, lay, self.gscale_button = _action_card("Gscale", self.run_gscale)
+        self.solint_edit = cal.field("Solution interval", "per integration (30s, scan)")
+        self.selfcal_button = cal.button("Selfcal", self.run_selfcal)
+
+        scale = bar.group("Gain scale", "With Bayes, the source models the Bayesian gscale compares.")
         # Off by default, as gscale's own default (difmap's): with a model made from these data, a floating
         # scale lets any flux the model misses pull the data down.
-        self.float_check = QtWidgets.QCheckBox("Float scale")
-        self.float_check.setChecked(False)
-        self.float_check.setToolTip("let the flux scale float onto the model's instead of keeping the data's "
-                                    "(only for a model whose flux density you trust more than the a-priori calibration)")
-        lay.addWidget(self.float_check)
-        self.bayes_check = QtWidgets.QCheckBox("Bayes")
-        self.bayes_check.setToolTip(
+        self.float_check = scale.switch(
+            "Float scale", False,
+            "let the flux scale float onto the model's instead of keeping the data's "
+            "(only for a model whose flux density you trust more than the a-priori calibration)")
+        self.bayes_check = scale.switch(
+            "Bayes", False,
             "Bayesian gscale (gscale(bayes=True)): each station left out of the source model in turn, the source "
-            "models ticked below compared, and the corrections shrunk towards the a-priori calibration")
-        lay.addWidget(self.bayes_check)
-        grid = QtWidgets.QGridLayout()
-        grid.setContentsMargins(18, 0, 0, 0)
-        self.model_checks = {}
-        for i, (name, on) in enumerate(BAYES_MODELS):
-            cb = QtWidgets.QCheckBox(name.capitalize().replace("Gauss", "Gauss "))
-            cb.setChecked(on)
-            cb.setEnabled(False)
-            grid.addWidget(cb, i // 2, i % 2)
-            self.model_checks[name] = cb
-        self.bayes_check.toggled.connect(
-            lambda on: [cb.setEnabled(on) for cb in self.model_checks.values()])
-        lay.addLayout(grid)
-        lay.addStretch(1)
-        cal.addWidget(card, 1)
+            "models chosen below compared, and the corrections shrunk towards the a-priori calibration")
+        self.model_checks = {name: scale.switch(label, on, indent=14) for name, label, on in BAYES_MODELS}
+        for box in self.model_checks.values():
+            box.parentWidget().setEnabled(False)
+            self.bayes_check.toggled.connect(box.parentWidget().setEnabled)
+        self.gscale_button = scale.button("Gscale", self.run_gscale)
 
-        # Smart flag: all the data (a box in a plot, after Shift+S, does it for a selection).
-        card, lay, self.smartflag_button = _action_card("Smart flag", self.run_smartflag)
-        self.smartflag_button.setToolTip(
+        flags = bar.group("Flagging", "All the data. Shift+S and a box in vplot or radplot flags a selection.")
+        self.smart_phase_check = flags.switch(
+            "Test phases", True, "test the phases as well as the amplitudes (off: amplitudes only)")
+        self.smart_sigma_edit = flags.field(
+            "Antenna sigma", "5", "threshold of an antenna's combined statistic, in Gaussian sigmas", self.run_smartflag)
+        self.smartflag_button = flags.button(
+            "Smart Flag", self.run_smartflag,
             "smartflag: find the antennas (and baselines) whose data depart from the rest, in all the data, "
             "and flag them over the time of the fault")
-        self.smart_phase_check = QtWidgets.QCheckBox("Test phases")
-        self.smart_phase_check.setChecked(True)
-        self.smart_phase_check.setToolTip("test the phases as well as the amplitudes (untick for amplitudes only)")
-        lay.addWidget(self.smart_phase_check)
-        self.smart_sigma_edit = QtWidgets.QLineEdit()
-        self.smart_sigma_edit.setPlaceholderText("5")
-        self.smart_sigma_edit.setToolTip("threshold of an antenna's combined statistic, in Gaussian sigmas")
-        self.smart_sigma_edit.returnPressed.connect(lambda: self.run_smartflag())
-        lay.addLayout(_labelled("Antenna sigma", self.smart_sigma_edit))
-        hint = QtWidgets.QLabel("all the data; Shift+S and a box in vplot or radplot flags a selection")
-        hint.setObjectName("hint")
-        hint.setWordWrap(True)
-        lay.addWidget(hint)
-        lay.addStretch(1)
-        cal.addWidget(card, 1)
-        col.addLayout(cal)
 
-        # -- imaging: the UV range and the taper (in M-lambda unless a unit is typed, "500k") and the map; the
-        # button, or Enter in a field, applies --
-        col.addWidget(_section("IMAGING"))
-        img = QtWidgets.QHBoxLayout()
-        img.setSpacing(10)
+        # The imaging setup; the button, or Enter in a field, applies.
         self.field_edits = {}
         # Fields typed into but not applied yet: the periodic sync must not overwrite them.
         self._typed = set()
 
-        def field_card(name, apply, fields, note):
-            card, lay, button = _action_card(name, apply)
-            row = QtWidgets.QHBoxLayout()
-            for key, label, placeholder, tip in fields:
-                e = QtWidgets.QLineEdit()
-                e.setPlaceholderText(placeholder)
-                e.setToolTip(tip)
-                e.returnPressed.connect(lambda: apply())
-                e.textEdited.connect(lambda _text, k=key: self._typed.add(k))
-                self.field_edits[key] = e
-                row.addLayout(_labelled(label, e), 1)
-            lay.addLayout(row)
-            hint = QtWidgets.QLabel(note)
-            hint.setObjectName("hint")
-            hint.setWordWrap(True)
-            lay.addWidget(hint)
-            lay.addStretch(1)
-            img.addWidget(card, 1)
-            return button
+        def field(group, key, label, placeholder, tip, apply):
+            edit = self.field_edits[key] = group.field(label, placeholder, tip, apply)
+            edit.textEdited.connect(lambda _text: self._typed.add(key))
 
-        units = "M\u03bb, or with a unit: 500k, 2e7 lambda"
-        self.uvrange_button = field_card("UV range", self.run_uvrange, (
-            ("uvmin", "Min", "0", "shortest UV radius imaged: M-lambda, or with a unit (500k)"),
-            ("uvmax", "Max", "no limit", "longest UV radius imaged; empty for no limit")), units)
-        self.uvtaper_button = field_card("Taper", self.run_uvtaper, (
-            ("value", "Value", "none", "the taper at the radius, between 0 and 1 (default 0.5); empty for no taper"),
-            ("radius", "Radius", "", "UV radius where the taper falls to the value: M-lambda, or with a unit")), units)
-        self.mapsize_button = field_card("Map size", self.run_mapsize, (
-            ("npix", "Pixels", "automatic", "pixels a side, a multiple of 4 (powers of 2 are fastest); "
-                                            "or width x height, 2048x1024"),
-            ("cell", "Cell (mas)", "automatic", "size of a pixel in mas: a few of them should fit across the beam")),
-            "an empty field is chosen from the data")
-        col.addLayout(img)
-        self._sync_fields()
+        imaging = bar.group("Imaging", "M\u03bb, or with a unit: 500k, 2e7 lambda.")
+        field(imaging, "uvmin", "UV min", "0", "shortest UV radius imaged", self.run_uvrange)
+        field(imaging, "uvmax", "UV max", "no limit", "longest UV radius imaged", self.run_uvrange)
+        self.uvrange_button = imaging.button("Apply UV Range", self.run_uvrange)
+        field(imaging, "value", "Taper value", "none", "the taper at the radius, between 0 and 1; empty for no taper",
+              self.run_uvtaper)
+        field(imaging, "radius", "Taper radius", "", "the UV radius where the taper falls to the value",
+              self.run_uvtaper)
+        self.uvtaper_button = imaging.button("Apply Taper", self.run_uvtaper)
 
-        col.addStretch(1)
-        row = QtWidgets.QHBoxLayout()
-        row.addStretch(1)
-        reload_all = QtWidgets.QPushButton("Reload all")
-        reload_all.setToolTip("read the data again in every panel")
-        reload_all.clicked.connect(lambda: self.reload())
-        row.addWidget(reload_all)
-        col.addLayout(row)
-        scroll.setWidget(body)
-        outer = QtWidgets.QVBoxLayout(page)
-        outer.setContentsMargins(0, 0, 0, 0)
-        outer.addWidget(scroll)
-        return page
+        size = bar.group("Map size", "An empty field is chosen from the data.")
+        field(size, "npix", "Pixels", "automatic", "pixels a side, a multiple of 4 (powers of 2 are fastest); "
+                                                   "or width x height: 2048x1024", self.run_mapsize)
+        field(size, "cell", "Cell size (mas)", "automatic",
+              "the size of a pixel: a few of them should fit across the beam", self.run_mapsize)
+        self.mapsize_button = size.button("Apply Map Size", self.run_mapsize)
+        #: What the controls show of the data (`_PlotPanel._data`).
+        self._shown = ()
+        return bar
 
-    def _sync_fields(self):
-        """Show the observation's UV range, taper and map size in the Main tab, so that a change made in the map panel or in Python shows here too. A field typed into is left alone until its card is applied (`_typed`), not only while it has the focus: moving to the next field, or to the button, must not wipe what was typed."""
-        if self.obs is None:
+    def _sync_controls(self):
+        """Show the observation in the controls: a line on the data and on the model, what can be done with them, and its UV range, taper and map size, so that a change made in the map panel or in Python shows here too. A field typed into is left alone until it is applied (`_typed`), not only while it has the focus: moving to the next field, or to the button, must not wipe what was typed."""
+        obs = self.obs
+        shown = self.map_panel._data()
+        if shown != self._shown:
+            self._shown = shown
+            about = commands.summary(obs) if obs is not None else {}
+            for key, label in self.about.items():
+                label.setText(about.get(key, ""))
+                label.parentWidget().setVisible(bool(about))
+            has_model = obs is not None and bool(obs.model)
+            self.selfcal_group.footer.setVisible(obs is not None and not has_model)
+            for button in (self.selfcal_button, self.gscale_button):
+                button.setEnabled(has_model)
+            for button in (self.smartflag_button, self.uvrange_button, self.uvtaper_button, self.mapsize_button,
+                           self.save_button):
+                button.setEnabled(obs is not None)
+        if obs is None:
             return
-        for key, text in commands.fields(self.obs).items():
+        for key, text in commands.fields(obs).items():
             e = self.field_edits[key]
             if key not in self._typed and not e.hasFocus() and e.text() != text:
                 e.setText(text)
 
-    def _make_output(self):
-        """The Output tab: what the session prints, and the buttons that save its products."""
+    def _welcome(self):
+        """What the map panel shows before there are data."""
         page = QtWidgets.QWidget()
-        page.setObjectName("controlsPage")
         lay = QtWidgets.QVBoxLayout(page)
-        lay.setContentsMargins(14, 10, 14, 14)
-        lay.setSpacing(8)
-        self.output = QtWidgets.QPlainTextEdit()
-        self.output.setObjectName("output")
-        self.output.setReadOnly(True)
-        self.output.setFont(QtGui.QFontDatabase.systemFont(
-            QtGui.QFontDatabase.SystemFont.FixedFont))
-        lay.addWidget(self.output, 1)
-        lay.addWidget(_section("SAVE:"))
-        card, inner = _card()
-        buttons = QtWidgets.QGridLayout()
-        buttons.setSpacing(8)
-        self.save_buttons = {}
-        for i, (kind, (label, *_)) in enumerate(SAVERS.items()):
-            b = QtWidgets.QPushButton(label)
-            b.clicked.connect(lambda _=False, k=kind: self.save_file(k))
-            buttons.addWidget(b, i // 4, i % 4)
-            self.save_buttons[kind] = b
-        inner.addLayout(buttons)
-        lay.addWidget(card)
+        lay.setSpacing(10)
+        button = QtWidgets.QPushButton("Open\u2026")
+        button.setObjectName("primary")
+        button.clicked.connect(lambda: self._open())
+        center = QtCore.Qt.AlignmentFlag.AlignHCenter
+        lay.addStretch(1)
+        lay.addWidget(heading("No Data", "emptyTitle"), 0, center)
+        lay.addWidget(heading("Open a UVFITS file or a Measurement Set, or drop one here.", "hint"), 0, center)
+        lay.addWidget(button, 0, center)
+        lay.addStretch(1)
         return page
 
     def _tab_shown(self):
         """The Python tab starts its session when it is first opened."""
+        self.clear_button.setVisible(self.tabs.currentWidget() is self.output)
         if self.tabs.currentWidget() is not self.python_page:
             return
         if self.console is None:
@@ -465,22 +428,30 @@ class Dashboard(PlotWindow):
             self.console.starts.connect(self._listen)
             self.console.ran.connect(self.follow)
             lay = QtWidgets.QVBoxLayout(self.python_page)
-            lay.setContentsMargins(14, 10, 14, 14)
+            lay.setContentsMargins(0, 0, 0, 0)
             lay.addWidget(self.console)
         self.console.setFocus()
 
+    def _toggle(self, panel):
+        self.expand(None if self.expanded is panel else panel)
+
     def expand(self, panel=None):
-        """Give the whole window to `panel` (one of `panels`, or `tabs`), whichever of its tabs is shown; None shows all four again, as they were. The others are left alone meanwhile, and catch up when they are back."""
+        """Give the whole window to `panel` (one of `panels`, or `tabs`), whichever of its tabs is shown; None shows all four again, as they were. The others are left alone meanwhile, and catch up when they are back. The sidebar steps aside too; its button still brings it."""
         rows, top, bottom = self._splitters
         if self.expanded is None and panel is not None:
-            self._sizes = [s.sizes() for s in self._splitters]
+            self._before = [s.sizes() for s in self._splitters], self.sidebar_button.isChecked()
+            self.sidebar_button.setChecked(False)
         for tabs, button in self.expand_buttons.items():
             tabs.setVisible(panel in (None, tabs))
             button.setChecked(tabs is panel)
         top.setVisible(panel in (None, self.time_panel, self.uv_panel))
         bottom.setVisible(panel in (None, self.map_panel, self.tabs))
-        if panel is None and self._sizes is not None:
-            for splitter, sizes in zip(self._splitters, self._sizes):
+        if panel is None and self._before is not None:
+            all_sizes, sidebar = self._before
+            self._before = None
+            self.sidebar_button.setChecked(sidebar)
+            self.centralWidget().layout().activate()
+            for splitter, sizes in zip(self._splitters, all_sizes):
                 splitter.setSizes(sizes)
         self.expanded = panel
         for p in self.panels:
@@ -530,8 +501,12 @@ class Dashboard(PlotWindow):
         self._dialog = dlg
         return dlg
 
-    def _browse(self):
-        """Choose the file to load with the platform's own dialog: a UVFITS file, or a Measurement Set - entering the MS folder accepts it, as does choosing the ``table.dat`` inside it."""
+    def _open(self):
+        """Choose a file and load it."""
+        return self._browse(load=True)
+
+    def _browse(self, load=False):
+        """Choose the file to load (and with `load`, load it) with the platform's own dialog: a UVFITS file, or a Measurement Set - entering the MS folder accepts it, as does choosing the ``table.dat`` inside it."""
         dlg = self._file_dialog(
             "Open a UVFITS file or a Measurement Set",
             filters=("Visibility data (*.uvf *.uvfits *.fits *.UVF *.UVFITS *.FITS table.dat)",
@@ -544,12 +519,14 @@ class Dashboard(PlotWindow):
             if os.path.basename(path) == "table.dat":
                 path = os.path.dirname(path)
             self.file_edit.setText(path)
+            if load:
+                self.load()
 
         def entered(directory):
             # A Measurement Set is a folder: going into one means it.
             if _is_ms(directory):
                 dlg.reject()
-                self.file_edit.setText(directory)
+                chosen(directory)
 
         dlg.fileSelected.connect(chosen)
         dlg.directoryEntered.connect(entered)
@@ -559,6 +536,17 @@ class Dashboard(PlotWindow):
     def _set_title(self):
         name = None if self.obs is None else self.obs.filename
         self.setWindowTitle("difmapy dashboard" + (f" ({name})" if name else ""))
+        self.subtitle.setText(name or "")
+        self.subtitle.setVisible(bool(name))
+
+    def dragEnterEvent(self, ev):
+        if _dropped(ev):
+            ev.acceptProposedAction()
+
+    def dropEvent(self, ev):
+        """A file, or the folder of a Measurement Set, dropped on the window is loaded - once whatever it was dragged from has been told."""
+        ev.acceptProposedAction()
+        QtCore.QTimer.singleShot(0, functools.partial(self.load, _dropped(ev)))
 
     # ---- actions --------------------------------------------------------
 
@@ -582,7 +570,7 @@ class Dashboard(PlotWindow):
         return out
 
     def load(self, path=None, timeavg=None, freqavg=None):
-        """Load a file into the dashboard, as `difmapy.load` does, and rebuild every plot for it. The arguments default to what the Main tab holds; `timeavg` and `freqavg` take what `load` takes (a time with a unit, a channel count or "all")."""
+        """Load a file into the dashboard, as `difmapy.load` does, and rebuild every plot for it. The arguments default to what the sidebar says; `timeavg` and `freqavg` take what `load` takes (a time with a unit, a channel count or "all")."""
         path = path or self.file_edit.text()
         self.file_edit.setText(os.fspath(path))
         obs = self._run("load", commands.load, path,
@@ -603,7 +591,7 @@ class Dashboard(PlotWindow):
         self._set_title()
         for panel in self.panels:
             panel.rebuild()
-        self._sync_fields()
+        self._sync_controls()
         if self.on_load is not None:
             self.on_load(obs)
 
@@ -611,30 +599,30 @@ class Dashboard(PlotWindow):
         return {"applied": keys, **{key: self.field_edits[key].text() for key in keys}}
 
     def run_uvrange(self):
-        """Image only the visibilities between the UV radii of the UV range card, and re-image."""
+        """Image only the visibilities between the UV radii typed, and re-image."""
         return self._run("uvrange", commands.uvrange, self.obs, **self._fields("uvmin", "uvmax"))
 
     def run_uvtaper(self):
-        """Taper the gridding weights with the Taper card's value and radius, and re-image."""
+        """Taper the gridding weights with the value and radius typed, and re-image."""
         return self._run("uvtaper", commands.uvtaper, self.obs, **self._fields("value", "radius"))
 
     def run_mapsize(self):
-        """Make the maps of the Map size card's pixels and cell size (empty: chosen from the data), and re-image."""
+        """Make the maps of the pixels and cell size typed (empty: chosen from the data), and re-image."""
         return self._run("mapsize", commands.mapsize, self.obs, **self._fields("npix", "cell"))
 
     def run_smartflag(self):
-        """Run `smartflag` over all the data, with what the Smart flag card says."""
+        """Run `smartflag` over all the data, with what its options say."""
         return self._run("smartflag", commands.smartflag, self.obs, use_phases=self.smart_phase_check.isChecked(),
                          antenna_sigma=self.smart_sigma_edit.text())
 
     def run_selfcal(self):
-        """Self-calibrate with what the Selfcal card says."""
+        """Self-calibrate with what its options say."""
         return self._run("selfcal", commands.selfcal, self.obs, phase=self.phase_check.isChecked(),
                          amp=self.amp_check.isChecked(), converge=self.converge_check.isChecked(),
                          solint=self.solint_edit.text())
 
     def run_gscale(self):
-        """Run `gscale` with what the Gscale card says; with "Bayes" ticked, the Bayesian one over the source models ticked under it."""
+        """Run `gscale` with what its options say; with "Bayes" on, the Bayesian one over the source models chosen under it."""
         return self._run("gscale", commands.gscale, self.obs, float_scale=self.float_check.isChecked(),
                          bayes=self.bayes_check.isChecked(),
                          models=[name for name, cb in self.model_checks.items() if cb.isChecked()])
@@ -658,8 +646,9 @@ class Dashboard(PlotWindow):
     # ---- keeping the panels in step ------------------------------------
 
     def _changed_in(self, _plot):
-        """An embedded plot changed the data or the model: bring the others up to date."""
+        """An embedded plot changed the data or the model: bring the others, and the controls, up to date."""
         self.sync()
+        self._sync_controls()
 
     def sync(self, force=False):
         """Reload the plots on show that are out of date (with `force`, all of them); those in hidden tabs when next shown."""
@@ -668,7 +657,7 @@ class Dashboard(PlotWindow):
 
     def follow(self):
         """Catch up with whatever was done here, in the Python tab or at the prompt: another `obs`, or changes to the one there is."""
-        if self.console is not None and self.console.running:
+        if self.console is not None and self.console.running and not self.console.reading:
             return
         from difmapy.observation import Observation
 
@@ -676,7 +665,7 @@ class Dashboard(PlotWindow):
         if isinstance(obs, Observation) and obs is not self.obs:
             self.show_observation(obs)
         self.sync()
-        self._sync_fields()
+        self._sync_controls()
 
     def reload(self):
         """Reload every plot (``r``, or the Reload all button)."""
@@ -687,8 +676,10 @@ class Dashboard(PlotWindow):
         return [p for panel in self.panels for p in panel.plots.values()]
 
     def key_help(self):
-        return [("r", "reload every panel"),
+        return [("Ctrl+O", "open a file"),
+                ("r / Ctrl+R", "reload every panel"),
                 ("F11", "give the panel in use the whole window, or go back to all four (Esc)"),
+                ("Ctrl+Alt+1 ... 4", "the same for the panel top left, top right, bottom left, bottom right"),
                 ("", "click into a plot to use its own keys (h there lists them)")]
 
     def keyPressEvent(self, ev):
@@ -705,6 +696,12 @@ class Dashboard(PlotWindow):
         # the dashboard or move a plot it was not aimed at.
 
     def closeEvent(self, ev):
+        if self.console is not None and self.console.reading:
+            # A cell waits for something to be typed: it is stopped first, and the window closes once it has ended.
+            self.console.ran.connect(self.close, QtCore.Qt.ConnectionType.QueuedConnection)
+            self.console.stop_reading()
+            ev.ignore()
+            return
         self._timer.stop()
         _stop_listening(self._listener)
         if self.console is not None:
@@ -719,48 +716,24 @@ def _is_ms(path) -> bool:
     return os.path.isdir(path) and os.path.exists(os.path.join(path, "table.dat"))
 
 
-def _section(text):
-    """A small capitalised heading over a group of cards."""
-    lbl = QtWidgets.QLabel(text)
-    lbl.setObjectName("sectionTitle")
-    return lbl
+def _dropped(ev) -> str | None:
+    """The file dragged onto the window, or None."""
+    return next((url.toLocalFile() for url in ev.mimeData().urls() if url.isLocalFile()), None)
 
 
-def _card():
-    """A rounded card, and the layout to fill it with."""
-    frame = QtWidgets.QFrame()
-    frame.setObjectName("card")
-    style.add_shadow(frame)
-    lay = QtWidgets.QVBoxLayout(frame)
-    lay.setContentsMargins(14, 12, 14, 12)
-    lay.setSpacing(8)
-    return frame, lay
-
-
-def _action_card(name, slot):
-    """A card headed by the button that runs `slot`; the options go under it. Returns (card, layout, button)."""
-    frame, lay = _card()
-    button = QtWidgets.QPushButton(name)
-    button.setObjectName("action")
-    if style.native_controls():
-        # macOS draws a default button in the accent colour: the actions
-        # stand out as in the web style, without grey bars.
-        button.setDefault(True)
-        button.setAutoDefault(False)
-    button.clicked.connect(lambda: slot())
-    lay.addWidget(button)
-    return frame, lay, button
-
-
-def _labelled(text, widget):
-    """`widget` with a small caption above it."""
-    box = QtWidgets.QVBoxLayout()
-    box.setSpacing(3)
-    lbl = QtWidgets.QLabel(text)
-    lbl.setObjectName("hint")
-    box.addWidget(lbl)
-    box.addWidget(widget)
-    return box
+def _tool_button(name, tip, slot=None, text=""):
+    """A button of a bar, that runs `slot`. Its picture is in the style sheet, by `name`."""
+    button = QtWidgets.QToolButton()
+    button.setObjectName(name)
+    button.setToolTip(tip)
+    button.setFocusPolicy(QtCore.Qt.FocusPolicy.NoFocus)
+    button.setAccessibleName(text or name)
+    if text:
+        button.setText(text)
+        button.setToolButtonStyle(QtCore.Qt.ToolButtonStyle.ToolButtonTextBesideIcon)
+    if slot is not None:
+        button.clicked.connect(lambda: slot())
+    return button
 
 
 def _stop_listening(listener, *_):
@@ -778,7 +751,7 @@ def dashboard(obs=None, block=None, on_load=None, namespace=None):
     Parameters
     ----------
     obs : Observation | None, default None
-        The observation to show; ``None`` opens the dashboard empty, to load a file from its Main tab.
+        The observation to show; ``None`` opens the dashboard empty, to load a file from it.
     block : bool | None, default None
         Wait until the window is closed. ``None`` blocks only when nothing else runs the Qt event loop: a plain script blocks, an IPython or Jupyter session does not.
     on_load : callable | None, default None

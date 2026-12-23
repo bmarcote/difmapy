@@ -71,8 +71,8 @@ struct ContentView: View {
             return true
         }
         .alert("difmapy", isPresented: Binding(get: { session.alertMessage != nil },
-                                               set: { if !$0 { session.alertMessage = nil } })) {
-            Button("OK") { session.alertMessage = nil }
+                                               set: { if !$0 { session.dismissAlert() } })) {
+            Button("OK") { session.dismissAlert() }
         } message: {
             Text(session.alertMessage ?? "")
         }
@@ -81,7 +81,8 @@ struct ContentView: View {
             Button("Not Now", role: .cancel) { session.answerCommandOffer(install: false) }
         } message: {
             Text("This links \(session.commandLink) to this app, so that typing difmapy in a Terminal starts the "
-                 + "interactive session (macOS may ask for your password). You can do it later in Settings.")
+                 + "interactive session (macOS may ask for your password). You can do it later in Settings."
+                 + (session.commandReplaces.map { "\n\nIt takes the place of \($0)." } ?? ""))
         }
         .task { session.startSoon() }
     }
@@ -585,12 +586,13 @@ struct SettingsView: View {
                 HStack {
                     Spacer()
                     Button(session.commandInstalled ? "Install Again…" : "Install…") { session.installCommand() }
-                        .disabled(!session.commandAvailable)
+                        .disabled(!session.started || session.commandProblem != nil)
                 }
             } header: {
                 Text("Terminal")
             } footer: {
-                Text("Links \(session.commandLink) to this app, so that typing difmapy in a Terminal starts the "
+                Text(session.commandProblem.map { "Not possible now: \($0)." }
+                     ?? "Links \(session.commandLink) to this app, so that typing difmapy in a Terminal starts the "
                      + "interactive session with the app's own Python. macOS may ask for your password.")
                     .foregroundStyle(.secondary)
             }

@@ -1,6 +1,6 @@
 """The commands of the graphical interfaces - the dashboard (`difmapy.plots.dashboard`) and the macOS app (`difmapy.macapp`): each takes the observation and what was typed in its fields, as text, runs the method behind it and prints what that reports. `UserError` is a refusal, worded for the user. Nothing here touches Qt.
 
-Also what both show and offer: `fields`, the imaging setup as text; `SAVERS`, the products that can be saved; `BAYES_MODELS`; and `Tee`, which hands on whatever the session prints.
+Also what both show and offer: `summary`, the data and the model in a line each; `fields`, the imaging setup as text; `SAVERS`, the products that can be saved; `BAYES_MODELS`; and `Tee`, which hands on whatever the session prints.
 """
 
 from __future__ import annotations
@@ -10,13 +10,14 @@ import os
 import re
 import sys
 
-from difmapy.units import format_uvdist
+from difmapy.units import format_flux, format_uvdist
 
-__all__ = ["UserError", "Tee", "listening", "SAVERS", "BAYES_MODELS", "fields", "load", "smartflag", "selfcal", "gscale",
+__all__ = ["UserError", "Tee", "listening", "SAVERS", "BAYES_MODELS", "summary", "fields", "load", "smartflag", "selfcal", "gscale",
            "uvrange", "uvtaper", "mapsize", "save", "default_name"]
 
-#: Source models the Bayesian `gscale` may compare, and which of them are ticked to begin with.
-BAYES_MODELS = (("clean", False), ("gauss1", True), ("gauss2", True), ("gauss3", True))
+#: Source models the Bayesian `gscale` may compare, what they are called, and which of them are on to begin with.
+BAYES_MODELS = (("clean", "CLEAN", False), ("gauss1", "1 Gaussian", True), ("gauss2", "2 Gaussians", True),
+                ("gauss3", "3 Gaussians", True))
 #: Taper value offered while no taper is set (the taper at the radius typed next to it).
 DEFAULT_TAPER_VALUE = 0.5
 #: Pixels a side beyond which a map is only made from Python: the images alone of a larger one take 10 GB.
@@ -90,7 +91,21 @@ def listening(listener):
                 setattr(sys, name, stream)
 
 
-# ---- the fields ---------------------------------------------------------
+# ---- what is shown ------------------------------------------------------
+
+def summary(obs) -> dict:
+    """The ``observation`` and its ``model``, in a line of text each."""
+    ncomp = len(obs.model)
+    return {
+        "observation": " · ".join((str(obs.source), _count(len(obs.antennas), "station"), _count(obs.nif, "IF"),
+                                   " ".join(obs.pols), f"{100 * obs.flagged_fraction:.1f}% flagged")),
+        "model": f"{_count(ncomp, 'component')}, {format_flux(obs.model_flux)}" if ncomp else "none",
+    }
+
+
+def _count(n, what) -> str:
+    return f"{n} {what}{'' if n == 1 else 's'}"
+
 
 def fields(obs) -> dict:
     """The imaging setup of `obs` as the fields show it: ``uvmin``, ``uvmax`` and ``radius`` in M-lambda, the taper ``value``, and ``npix`` (pixels) and ``cell`` (mas) of the map; empty for what is not set."""

@@ -38,7 +38,7 @@ def dashboard(obs=None, block=None):
     Parameters
     ----------
     obs : Observation | None, default None
-        The observation to show; ``None`` opens the dashboard empty, to load a file from its Main tab.
+        The observation to show; ``None`` opens the dashboard empty, to load a file from it.
     block : bool | None, default None
         Wait until the window is closed; ``None`` blocks only in a plain script.
 

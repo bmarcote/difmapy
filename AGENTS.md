@@ -374,29 +374,41 @@ edit.rs; obshift.c/resoff.c → geom.rs; clphs.c → closure.rs.
 - **pyqtgraph's `mkQApp` forces Fusion and its own icon on every Qt 6
   app.** `ensure_app` installs difmapy's application style sheet
   (`plots/style.py`, `style.apply`) and drawn icon (`plots/icon.py`).
-  The user wants the *web-like* style (typeface, rounded fields, blue
-  buttons, underlined tabs, lighter field captions) everywhere except
-  inside the macOS app, whose Qt controls (only those in the hosted
-  plots now) keep the native "macos" style -
+  The user wants the Qt dashboard to **look like the macOS app**
+  (2026-12-23; before, a web page): the same four panes, segmented
+  controls and right sidebar (`plots/sidebar.py`: groups of rows), with
+  the groups, buttons and labels of `Views.swift` in its order and words
+  - `test_all_the_commands_are_in_the_sidebar` compares the two. Inside
+  the app the Qt controls (only those in the hosted plots now) keep the
+  native "macos" style -
   `style.native_controls()` decides, by `$DIFMAPY_APP_BUNDLE` (set by
   the SwiftUI app) or `$DIFMAPY_STYLE`. In native mode never style
   QPushButton/QLineEdit/QTabBar, nor *any* rule matching a QScrollArea
-  (Qt then draws its scroll bars non-natively, with arrows); tab widgets
-  are not in document mode (that is a grey flat bar on macOS, not the
-  segmented control); the window is one surface, `palette(base)` in the
-  sheet (not an app palette, which would stop dark mode following the
-  system); cards are hairline outlines; action buttons are default
-  buttons, which macOS draws in the accent colour (only while the window
-  is active, so a `grab()` of an inactive window shows them grey).
-  Light
-  and dark follow `styleHints().colorSchemeChanged` (connected once in
+  (Qt then draws its scroll bars non-natively, with arrows); the window
+  is one surface, `palette(base)` in the sheet (not an app palette, which
+  would stop dark mode following the system). Light and dark follow `styleHints().colorSchemeChanged` (connected once in
   `apply`) - not a palette-change event handler, which re-fires on the
   palette the sheet itself sets.
 - **Both graphical interfaces run `difmapy/commands.py`** (2026-12-23):
   the fields as text in, `UserError` for a refusal, the method, and what
   it prints; also `SAVERS`, `fields()` (the imaging setup as text) and
   the `Tee`. A new control goes there first, then into the dashboard's
-  Main tab and the SwiftUI inspector (`macapp.OBS_COMMANDS`).
+  sidebar and the SwiftUI inspector (`macapp.OBS_COMMANDS`).
+- **Lines that only run on a Mac are not covered by the suite here**:
+  `for k in QStyleFactory` (a linter's rewrite of `.keys()`, 2026-12-23)
+  stopped the app at its start and passed every test.
+  `test_the_whole_session_as_the_mac_runs_it` now runs `macapp` in a
+  process that takes itself to be the app; a new Mac-only branch in the
+  Python belongs under it. The Swift can only be type-checked on Linux.
+- **`input()` in the Python tab** (`Console.read_line`: help(), %debug,
+  y/n questions) waits in a nested `QEventLoop` with the window live.
+  The console must not be stored in its `Shell` (bound method and all):
+  in a reference cycle it is freed by whichever thread the garbage
+  collector runs in, and a QWidget freed off the GUI thread crashes.
+- **The Terminal command** (`app_main`): the app asks when there is no
+  link to it yet, and remembers only a "no", per app path; not from a
+  read-only volume (disk image, App Translocation). `--dev` builds have
+  the command too.
 - **Plots know when they are out of date**: `PlotWindow.outdated()`
   compares `_state()` - the core's `revision`, which every binding that
   changes the data or the model bumps (`CoreObservation::changed`); for

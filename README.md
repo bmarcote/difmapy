@@ -827,41 +827,35 @@ as it was loaded.
 
 `obs.dashboard()` (`dashboard()` at the prompt, `difmapy --dashboard
 file.ms` from the shell, `difmapy.dashboard()` with no data yet) puts
-every view of the session in one window: `vplot`/`tplot`/`possm` in tabs
-top left, `radplot`/`projplot`/`corplot` top right, `mapplot` bottom
-left, and the controls and a Python session bottom right. The plots are the usual
-interactive ones, embedded; whatever changes the data, the model or the
-imaging - a flag edit, a CLEAN, a fit, a command typed in the Python tab
-or at the prompt - reloads those it leaves out of date, as `r` would
-(plots in hidden tabs when they are next shown). The button at the right
-of a panel's tabs (or F11) gives that panel the whole window, and gives
-the window back (or Esc).
+every view of the session in one window: `vplot`/`tplot`/`possm` top left,
+`radplot`/`projplot`/`corplot` top right, `mapplot` bottom left, and
+bottom right what the session prints (**Output**) or an interactive
+**Python** session. The panels follow each other: a flag edit, a CLEAN, a
+fit or a command typed in one reloads the others. The button at the right
+of a panel's tabs (or F11) gives it the whole window, and back.
 
-**Main** is a column of cards, each command's options under its
-button: **File...** (the platform's own open dialog: a UVFITS file, or a
-Measurement Set - entering its folder picks it) with optional
-`timeavg`/`freqavg` and **Load**; **Selfcal** (phase and/or amplitude,
-at a solution interval; by default converging with `modelfit`, as
-`selfcal(converge=True)`, when the model has components to fit),
-**Gscale** (float scale off by default, as for the command; with **Bayes** ticked it runs
-`gscale(bayes=True)` over the source models ticked under it, the
-Gaussians by default) and **Smart flag** (`smartflag` over all the data, testing the
-phases unless unticked, at the antenna sigma typed); **UV range**,
-**Taper** and **Map size** (pixels and cell size; an empty field is
-chosen from the data). **Python** is an interactive IPython session on
-the observation shown: `obs`, and difmap's commands (`clean(200)`,
-`selfcal()`, `addcmp(...)`, loops of them), with history, Tab completion
-and `clean?`. Opened from the `difmapy` prompt, it is that same session.
-**Output** shows everything the
-session prints, and under **Save:** buttons for the restored and dirty
-maps, the dirty beam, the model, the visibilities, the calibration and
-flag tables, and the whole session. A file loaded from the dashboard
-becomes the prompt's `obs`. From a terminal (GNU/Linux or macOS) every
-difmapy window is drawn in a web-like style - a clean typeface, rounded
-fields with a focus ring, blue action buttons, underlined tabs, lighter
-field captions - following the system's light or dark appearance; the
-macOS app keeps the native controls (`$DIFMAPY_STYLE=web|native`
-overrides).
+All the commands and their options are in a sidebar at the right, as in
+the macOS app: **Data** (the file, with an optional time and frequency
+average), **Self-calibration** (phase and/or amplitude, at a solution
+interval; by default converging with `modelfit` when the model has
+components to fit), **Gain scale** (with **Bayes**, `gscale(bayes=True)`
+over the source models chosen under it), **Flagging** (`smartflag` over
+all the data), **Imaging** (UV range and taper) and **Map size** (pixels
+and cell size; an empty field is chosen from the data). The bar at the
+top opens a file (or drop one on the window), reloads the plots, and
+saves the maps, the beam, the model, the visibilities, the calibration
+and flag tables, or the whole session.
+
+The Python tab is an IPython session on the observation shown: `obs`, and
+difmap's commands (`clean(200)`, `selfcal()`, `addcmp(...)`, loops of
+them), with history, Tab completion, `clean?` and `help()`. Opened from
+the `difmapy` prompt, it is that same session, and a file loaded from the
+dashboard becomes the prompt's `obs`.
+
+On GNU/Linux and from a terminal on macOS the window is drawn to look
+like the macOS app, whose own controls are native
+(`$DIFMAPY_STYLE=native` leaves them to the platform elsewhere too), and
+follows the system's light or dark appearance.
 
 ### Editing self-calibration solutions
 
@@ -891,9 +885,9 @@ Python session as the dashboard's. The button at the end of a pane's bar
 gives it the whole window. Loading, calibrating and saving run in the
 background while the window stays live. It embeds its own Python (a
 copy of uv's relocatable CPython with difmapy, PySide6-Essentials,
-casatools and the rest installed into it) and on first launch offers to
-link `/usr/local/bin/difmapy` to the `difmapy` command inside it (macOS
-asks for the password). Building needs Xcode. `--dev` builds
+casatools and the rest installed into it) and, if the Terminal has no
+`difmapy` command yet, offers to link `/usr/local/bin/difmapy` to the one
+inside it (macOS may ask for the password). Building needs Xcode. `--dev` builds
 `dist/difmapy-dev.app` on the current venv and checkout in seconds, for
 working on the app. `--no-ms` leaves out casatools (and with it the
 macOS 15 minimum; the app needs 14); the default ad hoc signature runs on

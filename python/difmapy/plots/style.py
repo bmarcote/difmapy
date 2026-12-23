@@ -1,14 +1,15 @@
-"""The look of difmapy's windows: a web-like design, or the platform's own controls.
+"""The look of difmapy's windows: that of a macOS window, drawn by a style sheet, or the platform's own controls.
 
-Everywhere but the macOS app, a style sheet draws every control the way a well-designed web page would: a clean sans-serif typeface, white rounded fields with a soft border and a blue focus ring, solid blue action buttons and outlined secondary ones, custom check boxes, underlined tabs, field captions in a lighter grey, cards with a soft shadow, and a dark console for the session output. It follows the system's light or dark appearance.
+Everywhere but the macOS app, a style sheet draws every control much as macOS draws those of the app, so that the dashboard looks alike on both: a clean sans-serif typeface, segmented controls over the panels, and a sidebar of grouped rows with switches, fields without a frame and small rounded buttons. It follows the system's light or dark appearance.
 
-In the macOS app (``difmapy.app``, a SwiftUI program whose own controls are native) the few Qt controls left - those inside the hosted plots, such as mapplot's weighting box - are left to the native style instead, and only the containers (cards, section titles, the output) are styled. ``$DIFMAPY_STYLE`` (``web`` or ``native``) overrides the choice.
+In the macOS app (``difmapy.app``, a SwiftUI program whose own controls are native) the few Qt controls left - those inside the hosted plots, such as mapplot's weighting box - are left to the native style instead, and only the containers are styled. ``$DIFMAPY_STYLE`` (``web`` or ``native``) overrides the choice.
 
 `apply` installs the style sheet on the application; it is called when the Qt application is created (`difmapy.plots.base.ensure_app`) and again when the system switches between light and dark.
 """
 
 from __future__ import annotations
 
+import hashlib
 import os
 import sys
 import tempfile
@@ -16,12 +17,11 @@ from pathlib import Path
 
 from pyqtgraph.Qt import QtCore, QtGui, QtWidgets
 
-__all__ = ["IS_MAC", "is_dark", "native_controls", "font_family", "palette", "stylesheet", "apply",
-           "add_shadow"]
+__all__ = ["IS_MAC", "is_dark", "native_controls", "font_family", "palette", "stylesheet", "apply"]
 
 IS_MAC = sys.platform == "darwin"
 
-#: Typefaces tried in order for the web style; the first one installed is used.
+#: Typefaces tried in order for the style sheet; the first one installed is used.
 FONT_FAMILIES = ("Inter", "SF Pro Text", ".AppleSystemUIFont", "Segoe UI", "Cantarell", "Ubuntu",
                  "Noto Sans", "Roboto", "Open Sans", "DejaVu Sans", "Helvetica Neue", "Arial")
 
@@ -52,7 +52,7 @@ def native_controls() -> bool:
 
 
 def font_family() -> str:
-    """The typeface of the web style: the first of `FONT_FAMILIES` that is installed."""
+    """The typeface of the style sheet: the first of `FONT_FAMILIES` that is installed."""
     try:
         have = set(QtGui.QFontDatabase.families())
     except Exception:  # no application yet
@@ -64,49 +64,57 @@ def font_family() -> str:
 
 
 def palette(dark=None) -> dict:
-    """The colours of the design, by role, for the light or dark appearance."""
+    """The colours of the design, by role, for the light or dark appearance: those of macOS."""
     dark = is_dark() if dark is None else bool(dark)
-    # The web style's console is dark in either appearance; the native one is not.
-    prompt = ("#6aa1ff" if dark else "#2563eb") if native_controls() else "#8ab4ff"
     if dark:
         return dict(
-            prompt=prompt,
-            window="#0f1115", surface="#171a21", raised="#1d212a", text="#e6e8ee", muted="#9aa3b2",
-            faint="#6b7383", border="#2a2f3a", field="#12151b", field_border="#323846",
-            accent="#4c8dff", accent_hover="#6aa1ff", accent_pressed="#3b78e7", accent_text="#ffffff",
-            hover="#222733", pressed="#2a303c", console="#0a0c10", console_text="#d7dde8",
-            selection="#2d4f8f", shadow=QtGui.QColor(0, 0, 0, 120),
+            window="#262628", surface="#1c1c1e", group="#303033", raised="#48484b", text="#f5f5f7", muted="#a1a1a6",
+            faint="#737378", border="#3a3a3d", field="#1c1c1e", field_border="#4a4a4e",
+            accent="#0a84ff", accent_hover="#3a9bff", accent_pressed="#0870da", accent_text="#ffffff",
+            hover="#3a3a3d", pressed="#454548", track="#3a3a3d", segment="#68686d", selection="#214f7c",
         )
     return dict(
-        prompt=prompt, window="#f4f6f9", surface="#ffffff", raised="#ffffff", text="#111827", muted="#6b7280",
-        faint="#9ca3af", border="#e5e7eb", field="#ffffff", field_border="#d1d5db",
-        accent="#2563eb", accent_hover="#1d4ed8", accent_pressed="#1e40af", accent_text="#ffffff",
-        hover="#f3f4f6", pressed="#e5e7eb", console="#0f172a", console_text="#e2e8f0",
-        selection="#bfdbfe", shadow=QtGui.QColor(16, 24, 40, 28),
+        window="#f5f5f7", surface="#ffffff", group="#ffffff", raised="#ffffff", text="#1d1d1f", muted="#6e6e73",
+        faint="#a1a1a6", border="#dedee2", field="#ffffff", field_border="#cbcbd0",
+        accent="#007aff", accent_hover="#2b8fff", accent_pressed="#0062cc", accent_text="#ffffff",
+        hover="#e9e9ec", pressed="#dcdce0", track="#e4e4e8", segment="#ffffff", selection="#b3d7ff",
     )
 
 
 def _assets(c) -> dict:
-    """The little images a style sheet cannot draw (check mark, chevrons), written as SVG files and returned as ``url()`` paths."""
+    """The little images a style sheet cannot draw (check mark, switches, the pictures of the buttons), written as SVG files and returned as ``url()`` paths."""
     folder = Path(tempfile.gettempdir()) / f"difmapy-style-{os.getuid() if hasattr(os, 'getuid') else 0}"
     folder.mkdir(parents=True, exist_ok=True)
+
+    def lines(path, color, size=16, width=1.5):
+        return (f'<svg xmlns="http://www.w3.org/2000/svg" width="{size}" height="{size}" viewBox="0 0 {size} {size}">'
+                f'<path d="{path}" fill="none" stroke="{color}" stroke-width="{width}" stroke-linecap="round" '
+                f'stroke-linejoin="round"/></svg>')
+
+    def switch(on, enabled):
+        x = 26 if on else 10
+        return (f'<svg xmlns="http://www.w3.org/2000/svg" width="36" height="20" viewBox="0 0 36 20">'
+                f'<g opacity="{1 if enabled else 0.4}"><rect width="36" height="20" rx="10" '
+                f'fill="{c["accent"] if on else c["field_border"]}"/>'
+                f'<circle cx="{x}" cy="10.4" r="8.2" fill="#000000" opacity="0.12"/>'
+                f'<circle cx="{x}" cy="10" r="8" fill="#ffffff"/></g></svg>')
+
     svgs = {
-        "check": f'<svg xmlns="http://www.w3.org/2000/svg" width="16" height="16" viewBox="0 0 16 16">'
-                 f'<path d="M3.5 8.5l3 3 6-7" fill="none" stroke="{c["accent_text"]}" stroke-width="2.2" '
-                 f'stroke-linecap="round" stroke-linejoin="round"/></svg>',
-        "down": f'<svg xmlns="http://www.w3.org/2000/svg" width="12" height="12" viewBox="0 0 12 12">'
-                f'<path d="M3 4.5l3 3 3-3" fill="none" stroke="{c["muted"]}" stroke-width="1.6" '
-                f'stroke-linecap="round" stroke-linejoin="round"/></svg>',
-        "expand": f'<svg xmlns="http://www.w3.org/2000/svg" width="16" height="16" viewBox="0 0 16 16">'
-                  f'<path d="M9.5 6.5L13.5 2.5M10 2.5h3.5V6M6.5 9.5L2.5 13.5M6 13.5H2.5V10" fill="none" '
-                  f'stroke="{c["muted"]}" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"/></svg>',
-        "shrink": f'<svg xmlns="http://www.w3.org/2000/svg" width="16" height="16" viewBox="0 0 16 16">'
-                  f'<path d="M13.5 2.5L9.5 6.5M13 6.5H9.5V3M2.5 13.5L6.5 9.5M3 9.5h3.5V13" fill="none" '
-                  f'stroke="{c["accent"]}" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"/></svg>',
+        "check": lines("M3.5 8.5l3 3 6-7", c["accent_text"], width=2.2),
+        "down": lines("M3 4.5l3 3 3-3", c["muted"], size=12, width=1.6),
+        "expand": lines("M9.5 6.5L13.5 2.5M10 2.5h3.5V6M6.5 9.5L2.5 13.5M6 13.5H2.5V10", c["muted"]),
+        "shrink": lines("M13.5 2.5L9.5 6.5M13 6.5H9.5V3M2.5 13.5L6.5 9.5M3 9.5h3.5V13", c["accent"]),
+        "clear": lines("M3 4.5h10M6.2 4.5V3h3.6v1.5M4.2 4.5l.6 8.5h6.4l.6-8.5M6.8 7v3.8M9.2 7v3.8", c["muted"], width=1.3),
+        "open": lines("M2 12.5v-9h4l1.5 1.8H14v7.2z", c["text"], width=1.3),
+        "save": lines("M8 2.5v7.2M5.2 7L8 9.8 10.8 7M2.8 10.5v3h10.4v-3", c["text"], width=1.3),
+        "reload": lines("M13 8a5 5 0 1 1-1.6-3.7M13.2 2.2v2.6h-2.6", c["text"], width=1.3),
+        "sidebar": lines("M2 3.5h12v9H2zM10 3.5v9M11.4 5.6h1.2M11.4 7.6h1.2", c["text"], width=1.3),
+        "on": switch(True, True), "off": switch(False, True),
+        "on-disabled": switch(True, False), "off-disabled": switch(False, False),
     }
     out = {}
     for name, svg in svgs.items():
-        path = folder / f"{name}-{abs(hash(svg)) & 0xffffffff:08x}.svg"
+        path = folder / f"{name}-{hashlib.sha1(svg.encode()).hexdigest()[:10]}.svg"
         if not path.exists():
             path.write_text(svg)
         out[name] = path.as_posix()
@@ -130,119 +138,133 @@ def stylesheet(dark=None, native=None, glass=False) -> str:
     str
         The Qt style sheet.
     """
+    dark = is_dark() if dark is None else bool(dark)
     c = palette(dark)
     native = native_controls() if native is None else bool(native)
     if glass:
-        dark_ = is_dark() if dark is None else dark
-        c = dict(c, window="transparent",
-                 surface="rgba(44,44,48,0.62)" if dark_ else "rgba(255,255,255,0.66)")
+        c = dict(c, window="transparent", group="rgba(44,44,48,0.62)" if dark else "rgba(255,255,255,0.66)")
     a = _assets(c)
-    # The button that gives a panel the whole window.
-    expand = f"""
-    QToolButton#expand {{ border: none; border-radius: 6px; padding: 4px; margin: 3px 6px 3px 3px;
-                         image: url("{a['expand']}"); width: 16px; height: 16px; }}
-    QToolButton#expand:hover {{ background: {c['hover']}; }}
-    QToolButton#expand:checked {{ image: url("{a['shrink']}"); }}
-    """
-    if native:
-        return expand + _native_containers(c, dark=is_dark() if dark is None else bool(dark))
-    # The containers of the web style.
-    css = expand + f"""
-    QWidget#controlsPage, QScrollArea#controlsScroll,
-    QScrollArea#controlsScroll > QWidget > QWidget {{ background: {c['window']}; }}
-    QFrame#card {{
-        background: {c['surface']};
-        border: 1px solid {c['border']};
-        border-radius: 14px;
-    }}
-    QFrame#card QLabel, QFrame#card QCheckBox {{ background: transparent; }}
-    QLabel#sectionTitle {{
-        color: {c['faint']}; background: transparent;
-        font-size: 11px; font-weight: 700; letter-spacing: 1px;
-        padding: 8px 4px 0px 4px;
-    }}
-    QLabel#hint {{ color: {c['muted']}; background: transparent; font-size: 12px; }}
-    QLabel#footer {{ color: {c['muted']}; background: transparent; border-top: 1px solid {c['border']};
+    # The containers, and the pictures of the bars' buttons. In the macOS app (`native`) no rule may match a scroll
+    # area, tab widget, button or field: Qt then stops drawing it (and, for a scroll area, its scroll bars) natively.
+    css = f"""
+    QFrame#toolbar, QFrame#bar {{ background: {c['window']}; border: none; border-bottom: 1px solid {c['border']}; }}
+    QFrame#toolbar {{ min-height: 40px; }}
+    QFrame#bar {{ min-height: 39px; max-height: 39px; }}
+    QWidget#sidebar, QWidget#sidebarBody {{ background: {c['window']}; }}
+    QFrame#group {{ background: {c['group']}; border: 1px solid {c['border']}; border-radius: 10px; }}
+    QFrame#firstRow, QFrame#row {{ background: transparent; border: none; }}
+    QFrame#row {{ border-top: 1px solid {c['border']}; }}
+    QFrame#row QLabel, QFrame#firstRow QLabel {{ background: transparent; }}
+    QLabel#rowValue {{ color: {c['muted']}; }}
+    QLabel:disabled {{ color: {c['faint']}; }}
+    QLabel#windowTitle, QLabel#barTitle {{ background: transparent; font-weight: 600; }}
+    QLabel#groupTitle {{ background: transparent; font-size: 15px; font-weight: 600; }}
+    QLabel#emptyTitle {{ background: transparent; font-size: 18px; font-weight: 600; }}
+    QLabel#empty {{ background: transparent; color: {c['faint']}; }}
+    QLabel#hint {{ background: transparent; color: {c['muted']}; font-size: 11px; }}
+    QLabel#footer {{ background: transparent; color: {c['muted']}; border-top: 1px solid {c['border']};
                     padding: 3px 6px; font-size: 10px; }}
-    QPlainTextEdit#output, QTextEdit#console {{
-        background: {c['console']}; color: {c['console_text']};
-        border: 1px solid {c['border']}; border-radius: 12px; padding: 10px;
-        selection-background-color: {c['selection']};
-    }}
-    """
+    """ + "".join(f"""
+    QToolButton#{name} {{ border: none; border-radius: 6px; padding: 4px; image: url("{a[name]}");
+                         width: 16px; height: 16px; }}
+    QToolButton#{name}:hover {{ background: {c['hover']}; }}
+    QToolButton#{name}:pressed {{ background: {c['pressed']}; }}
+    """ for name in ("expand", "clear", "reload", "sidebar")) + f"""
+    QToolButton#expand:checked {{ image: url("{a['shrink']}"); }}
+    """ + "".join(f"""
+    QToolButton#{name} {{ border: none; border-radius: 6px; padding: 5px 10px 5px 8px; qproperty-icon: url("{a[name]}"); }}
+    QToolButton#{name}:hover {{ background: {c['hover']}; }}
+    QToolButton#{name}:pressed {{ background: {c['pressed']}; }}
+    QToolButton#{name}:disabled {{ color: {c['faint']}; }}
+    QToolButton#{name}::menu-indicator {{ image: none; }}
+    """ for name in ("open", "save"))
+    if native:
+        return css + "QMainWindow, QStatusBar, QSplitter { background: palette(base); }"
     font = font_family()
     fixed = QtGui.QFontDatabase.systemFont(QtGui.QFontDatabase.SystemFont.FixedFont).family()
-    css += f"""
+    return f"""
     QWidget {{ font-family: "{font}"; font-size: 13px; color: {c['text']}; }}
-    QPlainTextEdit#output, QTextEdit#console {{ font-family: "{fixed}"; }}
-    QMainWindow, QDialog, QMessageBox, QTabWidget, QStackedWidget {{ background: {c['window']}; }}
+    QMainWindow, QDialog, QMessageBox, QTabWidget {{ background: {c['window']}; }}
     QToolTip {{
         background: {c['raised']}; color: {c['text']};
         border: 1px solid {c['border']}; border-radius: 6px; padding: 5px 8px;
     }}
+    """ + css + f"""
+    /* the output and the Python session */
+    QPlainTextEdit#output, QTextEdit#console {{
+        font-family: "{fixed}"; background: {c['surface']}; border: none;
+        selection-background-color: {c['selection']}; selection-color: {c['text']};
+    }}
 
-    /* text fields */
+    /* text fields; those in a row of the sidebar show their frame when used */
     QLineEdit, QComboBox, QSpinBox, QDoubleSpinBox {{
         background: {c['field']}; color: {c['text']};
-        border: 1px solid {c['field_border']}; border-radius: 8px;
-        padding: 6px 10px; min-height: 20px;
+        border: 1px solid {c['field_border']}; border-radius: 6px;
+        padding: 3px 8px; min-height: 20px;
         selection-background-color: {c['selection']}; selection-color: {c['text']};
         placeholder-text-color: {c['faint']};
     }}
     QLineEdit:hover, QComboBox:hover {{ border-color: {c['faint']}; }}
-    QLineEdit:focus, QComboBox:focus {{ border: 2px solid {c['accent']}; padding: 5px 9px; }}
+    QLineEdit:focus, QComboBox:focus {{ border: 2px solid {c['accent']}; padding: 2px 7px; }}
     QLineEdit:disabled {{ color: {c['faint']}; background: {c['hover']}; }}
+    QLineEdit#rowField {{ background: transparent; border-color: transparent; }}
+    QLineEdit#rowField:hover {{ border-color: {c['field_border']}; }}
+    QLineEdit#rowField:focus {{ background: {c['field']}; border-color: {c['accent']}; }}
     QComboBox::drop-down {{ border: none; width: 26px; }}
     QComboBox::down-arrow {{ image: url("{a['down']}"); width: 12px; height: 12px; }}
-    QComboBox QAbstractItemView {{
-        background: {c['raised']}; border: 1px solid {c['border']}; border-radius: 8px;
-        padding: 4px; selection-background-color: {c['hover']}; selection-color: {c['text']};
-        outline: none;
+    QComboBox QAbstractItemView, QMenu {{
+        background: {c['group']}; border: 1px solid {c['border']}; border-radius: 6px; padding: 4px;
     }}
+    QComboBox QAbstractItemView {{ selection-background-color: {c['accent']}; selection-color: {c['accent_text']};
+                                  outline: none; }}
+    QMenu::item {{ padding: 5px 22px 5px 12px; border-radius: 5px; }}
+    QMenu::item:selected {{ background: {c['accent']}; color: {c['accent_text']}; }}
+    QMenu::item:disabled {{ color: {c['faint']}; background: transparent; }}
+    QMenu::separator {{ height: 1px; background: {c['border']}; margin: 4px 8px; }}
 
-    /* buttons: outlined by default, solid blue for actions */
+    /* buttons */
     QPushButton {{
         background: {c['raised']}; color: {c['text']};
-        border: 1px solid {c['field_border']}; border-radius: 8px;
-        padding: 7px 16px; min-height: 20px; font-weight: 600;
+        border: 1px solid {c['field_border']}; border-radius: 6px; padding: 3px 12px; min-height: 18px;
     }}
     QPushButton:hover {{ background: {c['hover']}; }}
     QPushButton:pressed {{ background: {c['pressed']}; }}
-    QPushButton:focus {{ border: 2px solid {c['accent']}; padding: 6px 15px; }}
-    QPushButton:disabled {{ color: {c['faint']}; }}
-    QPushButton#primary, QPushButton#action {{
-        background: {c['accent']}; color: {c['accent_text']}; border: 1px solid {c['accent']};
-    }}
-    QPushButton#primary:hover, QPushButton#action:hover {{
-        background: {c['accent_hover']}; border-color: {c['accent_hover']};
-    }}
-    QPushButton#primary:pressed, QPushButton#action:pressed {{
-        background: {c['accent_pressed']}; border-color: {c['accent_pressed']};
-    }}
-    QPushButton#primary:focus, QPushButton#action:focus {{ border: 2px solid {c['accent_hover']}; }}
+    QPushButton:focus {{ border-color: {c['accent']}; }}
+    QPushButton:disabled {{ color: {c['faint']}; background: transparent; border-color: {c['border']}; }}
+    QPushButton#primary {{ background: {c['accent']}; color: {c['accent_text']}; border-color: {c['accent']};
+                          padding: 5px 16px; }}
+    QPushButton#primary:hover {{ background: {c['accent_hover']}; }}
+    QPushButton#primary:pressed {{ background: {c['accent_pressed']}; }}
 
-    /* check boxes */
-    QCheckBox {{ spacing: 8px; background: transparent; }}
+    /* check boxes, and the switches of the sidebar */
+    QCheckBox {{ spacing: 7px; background: transparent; }}
     QCheckBox::indicator {{
-        width: 16px; height: 16px; border-radius: 5px;
+        width: 14px; height: 14px; border-radius: 4px;
         border: 1px solid {c['field_border']}; background: {c['field']};
     }}
     QCheckBox::indicator:hover {{ border-color: {c['accent']}; }}
     QCheckBox::indicator:checked {{
         background: {c['accent']}; border-color: {c['accent']}; image: url("{a['check']}");
     }}
+    QCheckBox#switch {{ spacing: 0px; }}
+    QCheckBox#switch::indicator {{ width: 36px; height: 20px; border: none; background: transparent;
+                                  image: url("{a['off']}"); }}
+    QCheckBox#switch::indicator:checked {{ image: url("{a['on']}"); }}
+    QCheckBox#switch::indicator:disabled {{ image: url("{a['off-disabled']}"); }}
+    QCheckBox#switch::indicator:checked:disabled {{ image: url("{a['on-disabled']}"); }}
 
-    /* tabs: underlined, as on a web page */
-    QTabWidget::pane {{ border: none; border-top: 1px solid {c['border']}; top: -1px; }}
-    QTabWidget::tab-bar {{ left: 8px; }}
+    /* tabs: a segmented control in the middle of a bar; a lone one is a title */
+    QTabWidget::pane {{ border: none; border-top: 1px solid {c['border']}; background: {c['surface']}; }}
+    QTabWidget::tab-bar {{ alignment: center; }}
     QTabBar {{ background: transparent; qproperty-drawBase: 0; }}
     QTabBar::tab {{
-        background: transparent; color: {c['muted']};
-        padding: 9px 14px 8px 14px; margin-right: 4px;
-        border: none; border-bottom: 2px solid transparent; font-weight: 600;
+        background: {c['track']}; border: 2px solid {c['track']}; margin: 7px 0px; padding: 2px 14px; min-height: 17px;
     }}
-    QTabBar::tab:hover {{ color: {c['text']}; }}
-    QTabBar::tab:selected {{ color: {c['accent']}; border-bottom: 2px solid {c['accent']}; }}
+    QTabBar::tab:first {{ border-top-left-radius: 7px; border-bottom-left-radius: 7px; }}
+    QTabBar::tab:last {{ border-top-right-radius: 7px; border-bottom-right-radius: 7px; }}
+    QTabBar::tab:hover:!selected {{ color: {c['muted']}; }}
+    QTabBar::tab:selected {{ background: {c['segment']}; border-radius: 7px; }}
+    QTabBar::tab:only-one {{ background: transparent; border-color: transparent; font-weight: 600; }}
 
     /* chrome */
     QStatusBar {{
@@ -257,38 +279,10 @@ def stylesheet(dark=None, native=None, glass=False) -> str:
     QScrollArea {{ border: none; background: transparent; }}
     QScrollBar:vertical {{ background: transparent; width: 10px; margin: 2px; }}
     QScrollBar:horizontal {{ background: transparent; height: 10px; margin: 2px; }}
-    QScrollBar::handle {{ background: {c['field_border']}; border-radius: 4px; min-height: 30px; min-width: 30px; }}
+    QScrollBar::handle {{ background: {c['field_border']}; border-radius: 3px; min-height: 30px; min-width: 30px; }}
     QScrollBar::handle:hover {{ background: {c['faint']}; }}
     QScrollBar::add-line, QScrollBar::sub-line, QScrollBar::add-page, QScrollBar::sub-page {{
         height: 0px; width: 0px; background: none;
-    }}
-    """
-    return css
-
-
-def _native_containers(c, dark) -> str:
-    """The macOS app's sheet: only the containers, and nothing that would take a control off the native style.
-
-    One surface for the whole window - the palette's base colour, the white (or near-black) the plots are drawn on, through ``palette(base)`` so that it follows the system's light and dark - so there are no grey bands between panels. Cards are hairline outlines with no fill. No rule may match a scroll area, tab widget, button or field: Qt then stops drawing it (and, for a scroll area, its scroll bars) natively.
-    """
-    line = "rgba(255,255,255,0.13)" if dark else "rgba(0,0,0,0.10)"
-    return f"""
-    QMainWindow, QStatusBar, QSplitter, QWidget#controlsPage, QWidget#controlsBody {{ background: palette(base); }}
-    QFrame#card {{
-        background: transparent;
-        border: 1px solid {line};
-        border-radius: 12px;
-    }}
-    QLabel#sectionTitle {{
-        color: {c['muted']}; background: transparent;
-        font-size: 11px; font-weight: 600; letter-spacing: 0.8px;
-        padding: 8px 2px 0px 2px;
-    }}
-    QLabel#hint {{ color: {c['muted']}; background: transparent; font-size: 11px; }}
-    QLabel#footer {{ color: {c['muted']}; background: transparent; border-top: 1px solid {line};
-                    padding: 3px 6px; font-size: 10px; }}
-    QPlainTextEdit#output {{
-        border: 1px solid {line}; border-radius: 10px; padding: 8px;
     }}
     """
 
@@ -298,7 +292,7 @@ _GLASS = False
 
 
 def apply(app=None, glass=None) -> str:
-    """Install the style sheet on the application (and, for the web style, the palette's placeholder colour), and follow the system when it switches between light and dark. Returns the sheet."""
+    """Install the style sheet on the application (and the design's colours in the palette), and follow the system when it switches between light and dark. Returns the sheet."""
     global _GLASS
     app = app or QtWidgets.QApplication.instance()
     if app is None:
@@ -327,15 +321,3 @@ def apply(app=None, glass=None) -> str:
             pal.setColor(role, QtGui.QColor(c[key]))
         app.setPalette(pal)
     return css
-
-
-def add_shadow(widget, dark=None):
-    """A soft drop shadow under a card (web style only: native controls get none)."""
-    if native_controls():
-        return None
-    effect = QtWidgets.QGraphicsDropShadowEffect(widget)
-    effect.setBlurRadius(22)
-    effect.setOffset(0, 3)
-    effect.setColor(palette(dark)["shadow"])
-    widget.setGraphicsEffect(effect)
-    return effect

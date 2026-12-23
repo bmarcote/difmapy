@@ -130,7 +130,7 @@ class MapPlot(PlotWindow):
                          + (f" ({obs.filename})" if obs.filename else ""))
         self.obs = obs
         #: Show the UV range and taper fields above the image (the
-        #: dashboard sets them in its own Main tab instead).
+        #: dashboard sets them in its sidebar instead).
         self.uv_controls = bool(uv_controls)
         self.what = what
         self.cmap = _cmap_name(cmap)
@@ -176,6 +176,9 @@ class MapPlot(PlotWindow):
         self.setCentralWidget(central)
         self.glw.setBackground("w")
         self.plot = self.glw.addPlot(row=0, col=0)
+        # pyqtgraph has a title ask for its whole length: a long one kept the map wider than a small panel, with the colour bar out of sight. Instead of asking, it takes a size that fits, and the map has what the histogram beside it can spare.
+        self.plot.titleLabel.updateMin = self._fit_title
+        self.glw.ci.layout.setColumnStretchFactor(0, 8)
         self.plot.setLabel("bottom", "Relative RA (mas)")
         self.plot.setLabel("left", "Relative Dec (mas)")
         self.plot.vb.setAspectLocked(True)
@@ -545,6 +548,14 @@ class MapPlot(PlotWindow):
             if max(-x0, x1) > 0.5 * extent[0] or max(-y0, y1) > 0.5 * extent[3]:
                 self.reset_ranges()
         self._extent = extent
+
+    def _fit_title(self):
+        """Draw the title as large as it is meant to be, or as fits over the map."""
+        label = self.plot.titleLabel
+        room, length = label.rect().width(), label.item.boundingRect().width()
+        scale = min(1.0, room / length) if room > 0 and length > 0 else 1.0
+        label.item.setScale(scale)
+        label.item.setPos(label.rect().center() - scale * label.item.boundingRect().center())
 
     def refresh(self):
         self._sync_weighting()

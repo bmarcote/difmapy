@@ -2,13 +2,14 @@
 
 It is IPython - magics, ``obs?``, Tab completion, history shared with IPython's own - on the names of the session: the observation shown is ``obs``, and difmap's commands act on it. At the ``difmapy`` prompt it is that very session, so a variable made in one is there in the other.
 
-What is typed runs where the plots live, in the GUI thread: anything goes, plots included, and the window waits for it as it does for its own buttons. What it prints appears as it comes; Ctrl+C stops it at the next thing printed (not in the macOS app, whose window only gets drawn meanwhile), and in the terminal the program was started from at once.
+What is typed runs where the plots live, in the GUI thread: anything goes, plots included, and the window waits for it as it does for its own buttons - except while it asks for something to be typed (``input()``, and so ``help()`` or ``%debug``). What it prints appears as it comes; Ctrl+C stops it at the next thing printed (not in the macOS app, whose window only gets drawn meanwhile), and in the terminal the program was started from at once.
 """
 
 from __future__ import annotations
 
 import builtins
 import contextlib
+import pydoc
 import signal
 import sys
 import time
@@ -91,14 +92,14 @@ class Shell:
         words = dict.fromkeys(c.text for c in found)
         return start, [w for w in words if typed.startswith("%") or not w.startswith("%")]
 
-    def run(self, source):
-        """Run a cell; what it prints, its result and its errors go to ``sys.stdout``."""
-        with self._hosted():
+    def run(self, source, read_line=input):
+        """Run a cell; what it prints, its result and its errors go to ``sys.stdout``, and `read_line` is its ``input()``."""
+        with self._hosted(read_line):
             self.ip.run_cell(source, store_history=True)
 
     @contextlib.contextmanager
-    def _hosted(self):
-        """No terminal while a cell runs: help is printed, not paged, and nothing can be read from the keyboard. Ctrl+C in the terminal the program was started from does stop the cell, whatever a prompt waiting there makes of it. And ``get_ipython()`` finds a shell, as whatever looks for one in a cell (astropy, matplotlib) expects."""
+    def _hosted(self, read_line):
+        """No terminal while a cell runs: help is printed, not paged, and ``input()`` is `read_line`. Ctrl+C in the terminal the program was started from does stop the cell, whatever a prompt waiting there makes of it. And ``get_ipython()`` finds a shell, as whatever looks for one in a cell (astropy, matplotlib) expects."""
         from IPython import get_ipython
         from IPython.core import page
 
@@ -106,11 +107,12 @@ class Shell:
             text = text.get("text/plain", "") if isinstance(text, dict) else str(text)
             print("\n".join(text.splitlines()[start:]))
 
-        def nothing_to_read(prompt=""):
-            raise RuntimeError("input() cannot read from the keyboard here")
+        def show_help(text, title=""):
+            print(pydoc.plain(text))
 
-        saved = page.page, builtins.input, self.ip.display_trap.hook
-        page.page, builtins.input, self.ip.display_trap.hook = show, nothing_to_read, self._show
+        saved = page.page, pydoc.pager, builtins.input, self.ip.display_trap.hook
+        page.page, pydoc.pager, builtins.input = show, show_help, read_line
+        self.ip.display_trap.hook = self._show
         stands_in = get_ipython() is None
         if stands_in:  # for the time of the cell only, as IPython.embed() does it
             for cls in type(self.ip)._walk_mro():
@@ -122,7 +124,7 @@ class Shell:
         try:
             yield
         finally:
-            page.page, builtins.input, self.ip.display_trap.hook = saved
+            page.page, pydoc.pager, builtins.input, self.ip.display_trap.hook = saved
             if stands_in:
                 type(self.ip).clear_instance()
             if handler is not None:
@@ -151,9 +153,17 @@ class _Waiting(QtCore.QObject):
         return True
 
 
+def _is_control(ev, key) -> bool:
+    """Ctrl and `key` as a terminal takes them. (Qt on macOS calls that Ctrl Meta, and Command Control.)"""
+    return ev.key() == key and ev.modifiers() == (_META if style.IS_MAC else _CTRL)
+
+
 def _is_interrupt(ev) -> bool:
-    """Ctrl+C as a terminal takes it. (Qt on macOS calls that key Meta, and Command Control.)"""
-    return ev.key() == _Key.Key_C and ev.modifiers() == (_META if style.IS_MAC else _CTRL)
+    return _is_control(ev, _Key.Key_C)
+
+
+#: How `Console.read_line` can end, other than with a line.
+_INTERRUPTED, _END_OF_INPUT = 1, 2
 
 
 class Console(QtWidgets.QTextEdit):
@@ -179,14 +189,18 @@ class Console(QtWidgets.QTextEdit):
         self.setAcceptDrops(False)
         self.setUndoRedoEnabled(True)
         self.setFont(QtGui.QFontDatabase.systemFont(QtGui.QFontDatabase.SystemFont.FixedFont))
-        if style.native_controls():  # no frame in a pane of the app; elsewhere the style sheet draws one
-            self.setFrameShape(QtWidgets.QFrame.Shape.NoFrame)
-            self.document().setDocumentMargin(8)
+        self.setFrameShape(QtWidgets.QFrame.Shape.NoFrame)
+        self.document().setDocumentMargin(10)
         self.shell = Shell(namespace)
         self.running = False
+        #: The event loop of `read_line`, while a cell waits for a line; what is typed is that line.
+        self.reading = None
+        self._line = ""
+        # What was printed meanwhile, by others than the cell.
+        self._held = []
         self._waiting = _Waiting()
         self._served = 0.0
-        self._from_thread.connect(self._append)
+        self._from_thread.connect(self._show)
         # History: the cells before, where Up has got to in them, and what had been typed.
         self._cells = self.shell.history()
         self._at = None
@@ -232,14 +246,19 @@ class Console(QtWidgets.QTextEdit):
         for _ in range((cursor.block().length() > 1) + (not self.document().isEmpty())):  # an empty line between
             cursor.insertBlock(QtGui.QTextBlockFormat())
         prompt = QtGui.QTextCharFormat()
-        prompt.setForeground(QtGui.QColor(style.palette()["prompt"]))
+        prompt.setForeground(QtGui.QColor(style.palette()["accent"]))
         prompt.setFontWeight(QtGui.QFont.Weight.Bold)
         cursor.insertText(f"In [{self.shell.number}]: ", prompt)
-        self._start = QtGui.QTextCursor(cursor)
-        self._start.setKeepPositionOnInsert(True)
+        self._type_here()
         self._type(cursor, text)
         self._trim()
-        # Undo takes back what was typed, never the transcript.
+        self.document().clearUndoRedoStacks()
+        self._to_end()
+
+    def _type_here(self):
+        """What is typed begins at the end of the text there is now. Undo takes back what was typed, never the transcript."""
+        self._start = self._end()
+        self._start.setKeepPositionOnInsert(True)
         self.document().clearUndoRedoStacks()
         self._to_end()
         self.setCurrentCharFormat(QtGui.QTextCharFormat())
@@ -313,7 +332,8 @@ class Console(QtWidgets.QTextEdit):
         app.setOverrideCursor(QtCore.Qt.CursorShape.WaitCursor)
         try:
             with listening(self.write):
-                self.shell.run(source)
+                # Not kept in the shell: a console in a cycle of references would be freed at any time, in any thread.
+                self.shell.run(source, self.read_line)
         except KeyboardInterrupt:  # outside the cell itself, by a hair
             self._append("KeyboardInterrupt\n")
         finally:
@@ -326,7 +346,9 @@ class Console(QtWidgets.QTextEdit):
         if QtCore.QThread.currentThread() is not self.thread():
             self._from_thread.emit(text)
             return
-        self._append(text)
+        self._show(text)
+        if self.reading:
+            return
         if time.monotonic() - self._served > 0.05:
             flags = QtCore.QEventLoop.ProcessEventsFlag
             # In the macOS app the rest of the window is not Qt's, and would take a click: it only gets drawn.
@@ -335,6 +357,51 @@ class Console(QtWidgets.QTextEdit):
         if self._waiting.stop:
             self._waiting.stop = False
             raise KeyboardInterrupt
+
+    def _show(self, text):
+        """Add `text` to the transcript - after the line that is being typed for `read_line`, if one is."""
+        if self.reading:
+            self._held.append(text)
+        else:
+            self._append(text)
+
+    def read_line(self, prompt="") -> str:
+        """``input()`` in a cell: the line typed after `prompt`. The window is live meanwhile, as it is when the prompt in a terminal waits. Ctrl+C stops the cell; Ctrl+D is the end of the input (EOFError)."""
+        if QtCore.QThread.currentThread() is not self.thread():
+            raise RuntimeError("input() can be used in the cell itself, not in a thread it starts")
+        print(prompt, end="", flush=True)
+        self._type_here()
+        self.setFocus()
+        app = QtWidgets.QApplication.instance()
+        app.removeEventFilter(self._waiting)
+        app.restoreOverrideCursor()
+        self.reading = QtCore.QEventLoop()
+        try:  # from the terminal the program was started from (an exception would be lost among the events)
+            handler = signal.signal(signal.SIGINT, lambda *_: self.stop_reading())
+        except ValueError:
+            handler = None
+        try:
+            end = self.reading.exec()
+        finally:
+            self.reading = None
+            if handler is not None:
+                signal.signal(signal.SIGINT, handler)
+            app.installEventFilter(self._waiting)
+            app.setOverrideCursor(QtCore.Qt.CursorShape.WaitCursor)
+        print()
+        held, self._held = "".join(self._held), []
+        if held:
+            self._append(held)
+        if end == _INTERRUPTED:
+            raise KeyboardInterrupt
+        if end != 0:  # or the whole application ends
+            raise EOFError
+        return self._line
+
+    def stop_reading(self):
+        """Interrupt a cell that waits in `read_line`."""
+        if self.reading:
+            self.reading.exit(_INTERRUPTED)
 
     # ---- the keyboard -------------------------------------------------
 
@@ -358,11 +425,13 @@ class Console(QtWidgets.QTextEdit):
             ev.ignore()  # the window's
         elif copying or ev.matches(QtGui.QKeySequence.StandardKey.SelectAll):
             super().keyPressEvent(ev)
+        elif self.reading and self._answer(ev):
+            pass
         elif _is_interrupt(ev):
             self._append("^C\n")
             self._at = None
             self._prompt()
-        elif key == _Key.Key_L and mods == (_META if style.IS_MAC else _CTRL):
+        elif _is_control(ev, _Key.Key_L):
             self.clear()
         elif key in (_Key.Key_Return, _Key.Key_Enter):
             self._enter(force=bool(mods & _SHIFT))
@@ -384,6 +453,20 @@ class Console(QtWidgets.QTextEdit):
             super().keyPressEvent(ev)
             if popup.isVisible():
                 self._narrow()
+
+    def _answer(self, ev) -> bool:
+        """A key typed for `read_line`: True if it ends the line, or means nothing in one. The others edit it as ever."""
+        key = ev.key()
+        if key in (_Key.Key_Return, _Key.Key_Enter):
+            self._line = self.source()
+            self.reading.exit(0)
+        elif _is_interrupt(ev):
+            self.stop_reading()
+        elif _is_control(ev, _Key.Key_D) and not self.source():
+            self.reading.exit(_END_OF_INPUT)
+        else:
+            return key in (_Key.Key_Up, _Key.Key_Down, _Key.Key_Tab) or _is_control(ev, _Key.Key_L)
+        return True
 
     @staticmethod
     def _same_block(a, b) -> bool:
@@ -506,13 +589,13 @@ class Console(QtWidgets.QTextEdit):
     # ---- pasting, dropping, the menu ------------------------------------
 
     def canInsertFromMimeData(self, source):
-        return source.hasText() and not self.running
+        return source.hasText() and (not self.running or self.reading is not None)
 
     def insertFromMimeData(self, source):
-        if source.hasText() and not self.running:
+        if self.canInsertFromMimeData(source):
             cursor = self._cursor_to_input()
             cursor.removeSelectedText()
-            self._type(cursor, source.text())
+            self._type(cursor, " ".join(source.text().split("\n")) if self.reading else source.text())
             self.setTextCursor(cursor)
             self.ensureCursorVisible()
 
@@ -525,7 +608,7 @@ class Console(QtWidgets.QTextEdit):
         menu.addAction("Copy", self.copy).setEnabled(self.textCursor().hasSelection())
         menu.addAction("Paste", self.paste).setEnabled(self.canPaste())
         menu.addSeparator()
-        menu.addAction("Clear", self.clear)
+        menu.addAction("Clear", self.clear).setEnabled(not self.running)
         menu.setAttribute(QtCore.Qt.WidgetAttribute.WA_DeleteOnClose)
         menu.popup(ev.globalPos())
 

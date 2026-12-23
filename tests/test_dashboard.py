@@ -34,11 +34,11 @@ def dash(obs):
 
 def test_panels_hold_the_plots_in_tabs(dash):
     """vplot/tplot/possm top left, radplot/projplot/corplot top right,
-    mapplot bottom left, Main/Output/Python bottom right; each plot is built
+    mapplot bottom left, Output/Python bottom right; each plot is built
     when its tab is first shown, and embedded rather than a window."""
     assert [dash.time_panel.tabText(i) for i in range(3)] == ["vplot", "tplot", "possm"]
     assert [dash.uv_panel.tabText(i) for i in range(3)] == ["radplot", "projplot", "corplot"]
-    assert [dash.tabs.tabText(i) for i in range(3)] == ["Main", "Output", "Python"]
+    assert [dash.tabs.tabText(i) for i in range(2)] == ["Output", "Python"]
     built = dash.plots()
     assert [type(p) for p in built] == [VPlot, RadPlot, MapPlot]
     for p in built:
@@ -120,7 +120,7 @@ def test_calibration_buttons(dash, obs):
 
 
 def test_load_rebuilds_every_plot(dash, uvfits_file, scanned_uvfits_file):
-    """A file loaded from the Main tab, with averaging, replaces the
+    """A file loaded from the sidebar, with averaging, replaces the
     observation and every plot; on_load hears about it."""
     seen = []
     dash.on_load = seen.append
@@ -183,14 +183,14 @@ def test_cli_dashboard_rebinds_the_session(uvfits_file, scanned_uvfits_file):
 
 
 def test_file_button_opens_a_native_dialog_without_blocking(dash, tmp_path):
-    """File... opens the platform's dialog asynchronously (the static
+    """Choose... opens the platform's dialog asynchronously (the static
     helpers run a nested modal loop, which IPython's input hook on macOS
     ends at once); a table.dat inside a Measurement Set, or entering the
-    MS folder, picks the MS."""
+    MS folder, picks the MS. Open, in the toolbar, loads it at once."""
     from pyqtgraph.Qt import QtWidgets
 
     labels = {b.text() for b in dash.findChildren(QtWidgets.QPushButton)}
-    assert "File…" in labels and not labels & {"UVFITS...", "MS..."}
+    assert "Choose…" in labels
     dlg = dash._browse()
     assert dlg.isVisible() and not dlg.testOption(
         QtWidgets.QFileDialog.Option.DontUseNativeDialog)
@@ -203,32 +203,92 @@ def test_file_button_opens_a_native_dialog_without_blocking(dash, tmp_path):
     dlg = dash._browse()
     dlg.directoryEntered.emit(str(ms))
     assert dash.file_edit.text() == str(ms) and not dlg.isVisible()
+    loaded = []
+    dash.load = lambda path=None: loaded.append(path or dash.file_edit.text())
+    dash.open_button.click()
+    dash._dialog.fileSelected.emit("/a/b.uvf")
+    dash._dialog.reject()
+    assert loaded == ["/a/b.uvf"]
 
 
-def test_controls_are_cards_and_output_has_a_save_heading(dash):
+def test_a_file_dropped_on_the_window_is_loaded(dash):
+    from pyqtgraph.Qt import QtCore, QtGui, QtWidgets
+
+    loaded = []
+    dash.load = loaded.append
+    data = QtCore.QMimeData()
+    Q = QtCore.Qt
+    for urls, want in ((["https://example.org/x.uvf"], []), (["file:///a/b%20c.uvf"], ["/a/b c.uvf"])):
+        data.setUrls([QtCore.QUrl(u) for u in urls])
+        enter = QtGui.QDragEnterEvent(QtCore.QPoint(5, 5), Q.DropAction.CopyAction, data, Q.MouseButton.LeftButton,
+                                      Q.KeyboardModifier.NoModifier)
+        enter.ignore()
+        dash.dragEnterEvent(enter)
+        assert enter.isAccepted() == bool(want)
+        if want:
+            dash.dropEvent(QtGui.QDropEvent(QtCore.QPointF(5, 5), Q.DropAction.CopyAction, data,
+                                            Q.MouseButton.LeftButton, Q.KeyboardModifier.NoModifier))
+        QtWidgets.QApplication.processEvents()
+        assert loaded == want
+
+
+def test_all_the_commands_are_in_the_sidebar(dash, obs):
+    """The groups of the macOS app's inspector, in its order and its words (packaging/macos/app/Views.swift); the toolbar opens, saves and hides it."""
+    import re
+
     from pyqtgraph.Qt import QtWidgets
 
-    cards = dash.tabs.findChildren(QtWidgets.QFrame, "card")
-    # data, selfcal, gscale (Bayes in it), smart flag, uv range, taper, map size, and the save buttons
-    assert len(cards) == 8
-    for button in (dash.selfcal_button, dash.gscale_button, dash.smartflag_button,
-                   dash.uvrange_button, dash.uvtaper_button, dash.mapsize_button):
-        card = button.parentWidget()
-        assert card.objectName() == "card"
-        # The button heads its card, the options are under it.
-        assert card.layout().itemAt(0).widget() is button
-    titles = [l.text() for l in dash.tabs.findChildren(QtWidgets.QLabel, "sectionTitle")]
-    assert "SAVE:" in titles and "CALIBRATION AND FLAGGING" in titles
-    # Smart flag sits in the calibration row, after Gscale.
-    row = dash.selfcal_button.parentWidget().parentWidget().layout()
-    cal = [l for l in (row.itemAt(i).layout() for i in range(row.count())) if l is not None
-           and any(l.itemAt(j).widget() is dash.gscale_button.parentWidget() for j in range(l.count()))][0]
-    assert [cal.itemAt(j).widget() for j in range(cal.count())] == [
-        b.parentWidget() for b in (dash.selfcal_button, dash.gscale_button, dash.smartflag_button)]
-    from pyqtgraph.Qt import QtWidgets as W
+    def texts(kind, name=""):
+        return [w.text() for w in dash.sidebar.findChildren(kind, name)]
 
-    assert "QFrame#card" in W.QApplication.instance().styleSheet()   # styled
+    groups = ["Data", "Self-calibration", "Gain scale", "Flagging", "Imaging", "Map size"]
+    assert texts(QtWidgets.QLabel, "groupTitle") == groups
+    buttons = ["Load", "Selfcal", "Gscale", "Smart Flag", "Apply UV Range", "Apply Taper", "Apply Map Size"]
+    assert texts(QtWidgets.QPushButton) == ["Choose…", *buttons]
+    swift = os.path.join(os.path.dirname(__file__), "..", "packaging", "macos", "app", "Views.swift")
+    if os.path.exists(swift):
+        app = open(swift, encoding="utf-8").read()
+        app = app[app.index("struct ControlsForm"):app.index("struct ActionRow")]
+        assert re.findall(r'SectionTitle\("([^"]+)"\)', app) == groups
+        assert re.findall(r'ActionRow\(title: "([^"]+)"', app) == buttons
+        labels = re.findall(r'(?:Toggle|TextField|LabeledContent)\("([^"]+)"', app)
+        rows = [r.label.text() for r in dash.sidebar.findChildren(QtWidgets.QFrame) if hasattr(r, "label")]
+        assert labels == [r for r in rows if r and r not in {label for _, label, _ in difmapy.commands.BAYES_MODELS}]
+    assert [a.text() for a in dash.save_menu.actions()] == [f"{label}…" for label, *_ in difmapy.commands.SAVERS.values()]
     assert dash.map_panel.current_plot().uv_edits == {}
+    dash.sidebar_button.click()
+    assert dash.sidebar.isHidden()
+    dash.sidebar_button.click()
+    assert not dash.sidebar.isHidden()
+
+
+def test_the_controls_say_what_can_be_done(obs, uvfits_file):
+    """Without data there is only a file to open; without a model, no calibration. A line on the data and one on the model follow them."""
+    from pyqtgraph.Qt import QtCore, QtTest
+
+    d = Dashboard()
+    calibrate = d.selfcal_button, d.gscale_button
+    others = d.smartflag_button, d.uvrange_button, d.uvtaper_button, d.mapsize_button, d.save_button
+    assert not any(b.isEnabled() for b in (*calibrate, *others, d.load_button))
+    assert d.about["model"].parentWidget().isHidden() and d.selfcal_group.footer.isHidden()
+    d.file_edit.setText(str(uvfits_file))
+    assert d.load_button.isEnabled()
+    d.show_observation(obs)
+    assert all(b.isEnabled() for b in others) and not any(b.isEnabled() for b in calibrate)
+    assert d.about["model"].text() == "none" and not d.selfcal_group.footer.isHidden()
+    assert f"{len(obs.antennas)} stations" in d.about["observation"].text()
+    obs.addcmp(2.5, 4.0, -2.5)
+    d.follow()
+    assert all(b.isEnabled() for b in calibrate) and d.selfcal_group.footer.isHidden()
+    assert d.about["model"].text() == "1 component, 2.5 Jy"
+    # A click anywhere on the row of a switch turns it, once.
+    d.show()
+    row = d.amp_check.parentWidget()
+    QtTest.QTest.mouseClick(row.label, QtCore.Qt.MouseButton.LeftButton)
+    assert d.amp_check.isChecked()
+    QtTest.QTest.mouseClick(d.amp_check, QtCore.Qt.MouseButton.LeftButton)
+    assert not d.amp_check.isChecked()
+    d.close()
 
 
 def test_save_without_a_path_asks_with_a_native_dialog(dash, obs, tmp_path):
@@ -357,14 +417,15 @@ def test_one_panel_can_have_the_whole_window(dash, obs):
     vplot, mapplot = dash.time_panel.current_plot(), dash.map_panel.current_plot()
     for tabs in everything:
         button = dash.expand_buttons[tabs]
-        assert tabs.cornerWidget() is button and not button.isChecked()
+        assert button.parentWidget() is tabs.cornerWidget() and not button.isChecked()
         QtTest.QTest.mouseClick(button, QtCore.Qt.MouseButton.LeftButton)
         assert dash.expanded is tabs and button.isChecked()
         assert [t.isVisible() for t in everything] == [t is tabs for t in everything]
         QtWidgets.QApplication.processEvents()
-        assert tabs.width() == dash.centralWidget().width() and tabs.height() == dash.centralWidget().height()
+        assert dash.sidebar.isHidden() and tabs.width() == dash.centralWidget().width()
+        assert tabs.height() == dash.centralWidget().height() - dash.open_button.parentWidget().height()
         QtTest.QTest.mouseClick(button, QtCore.Qt.MouseButton.LeftButton)
-        assert dash.expanded is None and all(t.isVisible() for t in everything)
+        assert dash.expanded is None and all(t.isVisible() for t in (*everything, dash.sidebar))
         QtWidgets.QApplication.processEvents()
         assert [s.sizes() for s in dash._splitters] == sizes
     # From one straight to another; out of sight, a plot waits.
@@ -448,3 +509,11 @@ def test_a_plot_just_drawn_is_up_to_date(dash, obs):
     obs.copy().clean(10)
     dash.follow()
     assert [p._revision for p in dash.plots()] == revs
+
+
+def test_a_narrow_map_keeps_its_colour_bar(dash, obs):
+    """The title of the map asked for its whole length, which put the colour bar and the histogram outside a small panel."""
+    dash.resize(1200, 760)
+    dash.render()
+    mapplot = dash.map_panel.current_plot()
+    assert mapplot.glw.ci.size().width() <= mapplot.glw.width() + 1

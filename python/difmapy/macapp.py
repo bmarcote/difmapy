@@ -265,14 +265,8 @@ class Session:
             filename=obs.filename,
             path=path,
             directory=os.path.dirname(os.path.normpath(path)) if path else None,
-            source=str(obs.source),
-            nif=int(obs.nif),
-            nantennas=len(obs.antennas),
-            pols=list(obs.pols),
-            flagged=float(obs.flagged_fraction),
+            summary=commands.summary(obs),
             ncomp=len(obs.model),
-            nvariable=int(obs.nvariable),
-            model_flux=float(obs.model_flux),
             fields=commands.fields(obs),
             save_names={kind: commands.default_name(obs, kind) for kind in SAVERS},
         )
@@ -293,15 +287,15 @@ class Session:
     # ---- the Terminal command --------------------------------------------
 
     def command_status(self):
-        """Whether to offer the Terminal command (first launch), whether it is installed, and where."""
+        """Whether to offer the Terminal command, whether it is installed, where, what is there in its place, and why it cannot be installed if it cannot."""
         from difmapy import app_main
 
-        target = app_main.command_target()
         return {"offer": app_main.command_offer_pending(), "installed": app_main.command_installed(),
-                "link": str(app_main.COMMAND_LINK), "target": str(target) if target else None}
+                "link": str(app_main.COMMAND_LINK), "replaces": app_main.command_replaces(),
+                "problem": app_main.command_problem()}
 
     def answer_command_offer(self, install=False):
-        """The first-launch question was answered (it is not asked again)."""
+        """The question whether to install the command was answered."""
         from difmapy import app_main
 
         ok, msg = app_main.answer_command_offer(bool(install))

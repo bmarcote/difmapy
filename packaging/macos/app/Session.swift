@@ -61,8 +61,13 @@ final class Session {
     // ---- the Terminal command
     var commandOffer = false
     var commandInstalled = false
-    var commandAvailable = false
     var commandLink = "/usr/local/bin/difmapy"
+    /// What runs under that name now, if it is something else than this app.
+    var commandReplaces: String?
+    /// Why the command cannot be installed from here (the app is still on its disk image), if it cannot.
+    var commandProblem: String?
+    /// The question whether to install it is still to be asked (`offerCommand`).
+    @ObservationIgnored private var commandOfferDue = false
 
     // ---- the panes: which plot each shows, and the pane that has the whole window, if one does
     var selection: [String: Int] = [:]
@@ -187,6 +192,7 @@ final class Session {
                     case .failure(let message):
                         session.report(message)
                     }
+                    session.offerCommand()
                 }
             }
         }
@@ -202,6 +208,11 @@ final class Session {
 
     func report(_ message: String) {
         alertMessage = message
+    }
+
+    func dismissAlert() {
+        alertMessage = nil
+        offerCommand()
     }
 
     func received(_ kind: String, _ payload: Any) {
@@ -233,28 +244,14 @@ final class Session {
         path = s["path"] as? String
         directory = s["directory"] as? String
         if let path { filePath = path }
-        let source = s["source"] as? String ?? ""
-        let nif = s["nif"] as? Int ?? 0
-        let stations = s["nantennas"] as? Int ?? 0
-        let pols = (s["pols"] as? [String] ?? []).joined(separator: " ")
-        let flagged = (s["flagged"] as? Double ?? 0) * 100
-        summary = "\(source) · \(stations) stations · \(nif) IF\(nif == 1 ? "" : "s") · \(pols) · "
-            + String(format: "%.1f%% flagged", flagged)
-        let ncomp = s["ncomp"] as? Int ?? 0
-        hasModel = ncomp > 0
-        let flux = s["model_flux"] as? Double ?? 0
-        modelSummary = ncomp == 0 ? "none" : "\(ncomp) component\(ncomp == 1 ? "" : "s"), \(Self.formatFlux(flux))"
+        let about = s["summary"] as? [String: String] ?? [:]
+        summary = about["observation"] ?? ""
+        modelSummary = about["model"] ?? ""
+        hasModel = (s["ncomp"] as? Int ?? 0) > 0
         if let fields = s["fields"] as? [String: String] {
             for (key, text) in fields where !imagingEdited.contains(key) { imaging[key] = text }
         }
         saveNames = s["save_names"] as? [String: String] ?? [:]
-    }
-
-    static func formatFlux(_ jy: Double) -> String {
-        let a = abs(jy)
-        if a >= 1 || a == 0 { return String(format: "%.3g Jy", jy) }
-        if a >= 1e-3 { return String(format: "%.3g mJy", jy * 1e3) }
-        return String(format: "%.3g µJy", jy * 1e6)
     }
 
     // MARK: the output
@@ -406,9 +403,24 @@ final class Session {
     func refreshCommandStatus(offer: Bool = false) {
         guard started, let s = call("command_status") as? [String: Any] else { return }
         commandInstalled = s["installed"] as? Bool ?? false
-        commandAvailable = s["target"] is String
         commandLink = s["link"] as? String ?? commandLink
-        if offer { commandOffer = s["offer"] as? Bool ?? false }
+        commandReplaces = s["replaces"] as? String
+        commandProblem = s["problem"] as? String
+        if offer {
+            commandOfferDue = s["offer"] as? Bool ?? false
+            offerCommand()
+        }
+    }
+
+    /// Ask whether to install the command, once the window is up and nothing else is going on: it shows one alert at a
+    /// time, and the question must not be lost to a message (a file named at launch that could not be loaded).
+    func offerCommand() {
+        guard commandOfferDue else { return }
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.5) {
+            guard self.commandOfferDue, !self.busy, self.alertMessage == nil else { return }
+            self.commandOfferDue = false
+            self.commandOffer = true
+        }
     }
 
     func answerCommandOffer(install: Bool) {

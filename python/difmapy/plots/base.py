@@ -167,12 +167,11 @@ def ensure_app(plugin=False):
         from difmapy.plots import style
 
         # pyqtgraph puts every Qt 6 application on the Fusion style and
-        # its own icon. Fusion is the base the web-like style sheet is
+        # its own icon. Fusion is the base the style sheet is
         # drawn on (GNU/Linux, and the terminal on macOS); in the macOS
         # app the platform style goes back, for its native (Liquid Glass)
         # controls.
-        if style.native_controls() and app.platformName() == "cocoa" \
-                and "macos" in [k.lower() for k in QtWidgets.QStyleFactory]:
+        if style.native_controls() and app.platformName() == "cocoa":
             app.setStyle("macos")
         # The base style, by name: once a style sheet is installed,
         # app.style() is Qt's sheet wrapper and has none.

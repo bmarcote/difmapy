@@ -1,5 +1,6 @@
 """The dashboard's Python tab: an IPython session in a widget, on the names of the session."""
 
+import functools
 import os
 import signal
 import subprocess
@@ -59,8 +60,6 @@ def test_what_is_typed_runs_and_shows_its_result(console):
     assert "ZeroDivisionError" in text(console) and "\x1b" not in text(console)
     press(console, "x?", Key.Key_Return)                # printed, not paged
     assert "Type:        int" in text(console)
-    press(console, "input('? ')", Key.Key_Return)       # nobody could answer
-    assert "cannot read from the keyboard" in text(console)
     press(console, "exit", Key.Key_Return)
     assert "close the window to leave" in text(console) and console.isVisible()
 
@@ -165,6 +164,93 @@ def test_ctrl_c_stops_a_cell_at_the_next_print(console):
     assert "Out[3]: 6" in text(console)
 
 
+def when_asked(console, *steps):
+    """Take each of `steps` (a function) once the cell waits for something to be typed."""
+    def look(steps):
+        if console.reading:
+            steps[0]()
+            steps = steps[1:]
+        if steps:
+            QtCore.QTimer.singleShot(10, lambda: look(steps))
+
+    look(steps)
+
+
+def answer(console, *lines):
+    """Type each of `lines` (as `press` takes them) once the cell waits for it."""
+    when_asked(console, *(functools.partial(press, console, *line) for line in lines))
+
+
+def test_a_cell_can_ask_for_something_to_be_typed(console):
+    answer(console, ("4", Key.Key_Tab, Key.Key_Up, "3x", Key.Key_Backspace, Key.Key_Return))
+    console.execute("n = int(input('how many? ')) - 1; n")
+    assert text(console).endswith("how many? 43\nOut[1]: 42\n\nIn [2]: ")
+    assert console.shell.namespace["n"] == 42 and not console.running and console.reading is None
+    assert QtWidgets.QApplication.overrideCursor() is None
+    # Ctrl+D ends the input, Ctrl+C stops the cell.
+    answer(console, ((Key.Key_D, Interrupt),))
+    console.execute("input('a')")
+    assert "EOFError" in text(console)
+    answer(console, ("half a line", (Key.Key_C, Interrupt)))
+    console.execute("input('b'); print('went', 'on')")
+    assert "KeyboardInterrupt" in text(console) and "went on" not in text(console)
+    # What others print meanwhile comes after the line being typed.
+    when_asked(console, lambda: console.write("from elsewhere\n"), lambda: press(console, "ab", Key.Key_Return))
+    console.execute("input('c: ')")
+    assert "c: ab\nfrom elsewhere\nOut[" in text(console)
+    # Several lines pasted are one answer.
+    data = QtCore.QMimeData()
+    data.setText("x\ny")
+    when_asked(console, lambda: console.insertFromMimeData(data), lambda: press(console, Key.Key_Return))
+    console.execute("z = input()")
+    assert console.shell.namespace["z"] == "x y"
+    # Not from a thread, which the window does not wait for.
+    refused = []
+    console.shell.namespace["refused"] = refused
+    console.execute(textwrap.dedent("""
+        import threading
+        def ask():
+            try:
+                input()
+            except RuntimeError as exc:
+                refused.append(str(exc))
+        t = threading.Thread(target=ask); t.start(); t.join()"""))
+    assert refused and "not in a thread it starts" in refused[0]
+
+
+def test_a_closed_console_goes_at_once(tmp_path, monkeypatch):
+    """Not when Python next collects cycles, which may be in another thread - and crashes there."""
+    import weakref
+
+    monkeypatch.setenv("IPYTHONDIR", str(tmp_path))
+    c = Console({})
+    c.execute("1 + 1; print('x')")
+    gone = weakref.ref(c)
+    c.shell.close()
+    c.close()
+    del c
+    assert gone() is None
+
+
+def test_help_and_the_debugger(console, monkeypatch):
+    """help() asks what about; help(x) is printed, whatever the terminal the program was started from can do."""
+    import pydoc
+
+    monkeypatch.setattr(pydoc, "pager", lambda *_: pytest.fail("paged"))
+    answer(console, ("len", Key.Key_Return), ("q", Key.Key_Return))
+    console.execute("help()")
+    shown = text(console)
+    assert "Traceback" not in shown and "help> len\nHelp on built-in function len" in shown
+    assert "You are now leaving help" in shown and shown.endswith("In [2]: ")
+    console.execute("help(sorted)")
+    assert "Help on built-in function sorted" in text(console) and "\b" not in text(console)
+    console.execute("def f(a): return a / 0")
+    console.execute("f(12)")
+    answer(console, ("p a + 1", Key.Key_Return), ("q", Key.Key_Return))
+    console.execute("%debug")
+    assert "ipdb> p a + 1\n13\n" in text(console)
+
+
 def test_output_from_a_thread_and_a_progress_bar(console):
     console.shell.namespace["threading"] = threading
     console.execute("t = threading.Thread(target=print, args=('from a thread',)); t.start(); t.join()")
@@ -229,6 +315,29 @@ def test_another_observation_in_the_python_tab_is_the_dashboards(dash, scanned_u
     # And the other way round.
     again = dash.load(scanned_uvfits_file[0])
     assert c.shell.namespace["obs"] is again
+
+
+def test_the_window_is_live_while_a_cell_waits(dash):
+    """The buttons work and the plots follow while help() or input() waits; closing the window stops the cell first."""
+    dash.show()
+    dash.tabs.setCurrentWidget(dash.python_page)
+    c, radplot = dash.console, dash.uv_panel.current_plot()
+    seen = []
+
+    def meanwhile():
+        dash.obs.addcmp(2.5, 4.0, -2.5)
+        dash.follow()
+        seen.append(radplot.has_model() and dash.selfcal_button.isEnabled())
+        dash.selfcal_button.click()
+        seen.append("selfcal: phase" in dash.output.toPlainText())
+        dash.close()
+        seen.append(dash.isVisible())
+
+    when_asked(c, meanwhile)
+    c.execute("input('waits ')")
+    assert seen == [True, True, True] and "KeyboardInterrupt" in c.toPlainText()
+    QtWidgets.QApplication.processEvents()
+    assert not dash.isVisible()
 
 
 def test_a_plot_asked_for_in_the_python_tab_does_not_block_it(dash, monkeypatch):

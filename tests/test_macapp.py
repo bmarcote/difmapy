@@ -90,7 +90,8 @@ def test_load_on_the_worker_then_finish(session, uvfits_file):
     assert s["loaded"] and session.obs is not None
     assert s["filename"] == os.path.basename(uvfits_file)
     assert s["directory"] == os.path.dirname(uvfits_file)
-    assert s["nif"] == session.obs.nif and s["nantennas"] == len(session.obs.antennas)
+    assert s["summary"] == commands.summary(session.obs) and s["summary"]["model"] == "none"
+    assert f"{len(session.obs.antennas)} stations" in s["summary"]["observation"]
     assert s["ncomp"] == 0 and s["fields"] == {"uvmin": "", "uvmax": "", "value": "0.5", "radius": "", "npix": "256",
                                                "cell": "0.25"}
     assert s["save_names"]["model"] == os.path.splitext(s["filename"])[0] + ".mod"
@@ -165,7 +166,7 @@ def test_calibration_needs_a_model(session, uvfits_file):
     assert "ok" in on_worker("gscale", float_scale=True)
     assert "at least one source model" in on_worker("gscale", bayes=True, models=[])["error"]
     s = call("finish", command="gscale")["ok"]
-    assert s["ncomp"] == 1 and s["model_flux"] == pytest.approx(2.5)
+    assert s["ncomp"] == 1 and s["summary"]["model"] == "1 component, 2.5 Jy"
 
 
 def test_uv_range_and_taper(session, uvfits_file):
@@ -303,3 +304,51 @@ def test_the_python_pane(session, uvfits_file, scanned_uvfits_file, tmp_path, mo
     assert call("detach", pane="python")["ok"] and not console.isVisible()
     call("shutdown")
     assert session.console is None
+
+
+APP = """
+import json, sys
+from difmapy.plots import style
+style.IS_MAC = True                                      # as on a Mac, and $DIFMAPY_APP_BUNDLE is set
+from pyqtgraph.Qt import QtCore, QtWidgets
+QtWidgets.QApplication.platformName = staticmethod(lambda: "cocoa")
+from difmapy import macapp
+macapp.connect(0)
+
+def call(name, **args):
+    reply = json.loads(macapp.dispatch(name, json.dumps(args)))
+    assert "ok" in reply, (name, reply)
+    return reply["ok"]
+
+panes = call("start")["panes"]
+assert style.native_controls() and QtWidgets.QApplication.instance().property("difmapy_base_style")
+assert QtCore.QCoreApplication.testAttribute(QtCore.Qt.ApplicationAttribute.AA_PluginApplication)
+assert set(call("command_status")) == {"offer", "installed", "link", "replaces", "problem"}
+call("begin", label="load"); call("load", path=sys.argv[1]); state = call("finish", command="load")
+assert state["loaded"] and state["summary"]["observation"]
+for pane, plots in {**panes, "python": ["python"]}.items():
+    call("attach", pane=pane); call("show", pane=pane, width=600, height=400)
+    if pane != "python":
+        for i in range(len(plots)):
+            call("select", pane=pane, index=i)
+macapp.SESSION.console.execute("addcmp(1.0, 0, 0); 6 * 7")
+assert "Out[1]: 42" in macapp.SESSION.console.toPlainText()
+assert call("state")["ncomp"] == 1
+call("reload"); call("selftest")
+call("detach", pane="map"); call("shutdown")
+print("FINE")
+"""
+
+
+def test_the_whole_session_as_the_mac_runs_it(tmp_path, uvfits_file):
+    """Every command of the app but those that compute, in a process of its own that takes itself to be in the app: the lines that only run there are run here too. (One of them once failed at the start of the app, unseen by the other tests.)"""
+    import subprocess
+
+    script = tmp_path / "app.py"
+    script.write_text(APP)
+    env = dict(os.environ, IPYTHONDIR=str(tmp_path), HOME=str(tmp_path), QT_QPA_PLATFORM="offscreen",
+               DIFMAPY_APP_BUNDLE=str(tmp_path / "difmapy.app"),
+               PYTHONPATH=os.path.dirname(os.path.dirname(difmapy.__file__)))
+    r = subprocess.run([sys.executable, str(script), str(uvfits_file)], env=env, capture_output=True, text=True,
+                       timeout=120)
+    assert "FINE" in r.stdout and "Traceback" not in r.stdout + r.stderr, r.stdout[-3000:] + r.stderr[-3000:]
