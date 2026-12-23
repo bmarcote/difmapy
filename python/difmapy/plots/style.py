@@ -9,6 +9,7 @@ In the macOS app (``difmapy.app``, a SwiftUI program whose own controls are nati
 
 from __future__ import annotations
 
+import contextlib
 import hashlib
 import os
 import sys
@@ -17,7 +18,8 @@ from pathlib import Path
 
 from pyqtgraph.Qt import QtCore, QtGui, QtWidgets
 
-__all__ = ["IS_MAC", "is_dark", "native_controls", "font_family", "palette", "stylesheet", "apply"]
+__all__ = ["IS_MAC", "is_dark", "native_controls", "font_family", "palette", "plot_colors", "paper", "stylesheet",
+           "apply"]
 
 IS_MAC = sys.platform == "darwin"
 
@@ -26,8 +28,25 @@ FONT_FAMILIES = ("Inter", "SF Pro Text", ".AppleSystemUIFont", "Segoe UI", "Cant
                  "Noto Sans", "Roboto", "Open Sans", "DejaVu Sans", "Helvetica Neue", "Arial")
 
 
+#: Whether what is drawn goes on a page (see `paper`).
+_PAPER = False
+
+
+@contextlib.contextmanager
+def paper():
+    """Meanwhile, the colours are those of a page - light, the plots on white - whatever the appearance of the windows."""
+    global _PAPER
+    before, _PAPER = _PAPER, True
+    try:
+        yield
+    finally:
+        _PAPER = before
+
+
 def is_dark() -> bool:
-    """True when the system (or the application palette) is in dark mode; ``$DIFMAPY_APPEARANCE`` (``dark`` or ``light``) overrides it."""
+    """True when the system (or the application palette) is in dark mode; ``$DIFMAPY_APPEARANCE`` (``dark`` or ``light``) overrides it. Never on `paper`."""
+    if _PAPER:
+        return False
     forced = os.environ.get("DIFMAPY_APPEARANCE", "").strip().lower()
     if forced in ("dark", "light"):
         return forced == "dark"
@@ -79,6 +98,20 @@ def palette(dark=None) -> dict:
         accent="#007aff", accent_hover="#2b8fff", accent_pressed="#0062cc", accent_text="#ffffff",
         hover="#e9e9ec", pressed="#dcdce0", track="#e4e4e8", segment="#ffffff", selection="#b3d7ff",
     )
+
+
+def plot_colors() -> dict:
+    """The colours of the plots, by role: the ``background`` is that of the window they are in, the ``ink`` that of frames, ticks, curves and titles, the ``text`` that of the numbers and labels of the axes; ``model`` and ``flag`` are the reds of the model and of the flagged data."""
+    dark = is_dark()
+    if _PAPER:
+        background = "#ffffff"
+    elif native_controls():
+        background = QtGui.QGuiApplication.palette().color(QtGui.QPalette.ColorRole.Window).name()
+    else:
+        background = palette(dark)["window"]
+    if dark:
+        return dict(background=background, ink="#e1e1e6", text="#ffffff", model=(255, 82, 74), flag=(255, 105, 97))
+    return dict(background=background, ink="#1e1e1e", text="#969696", model=(214, 30, 30), flag=(220, 40, 40))
 
 
 def _assets(c) -> dict:
@@ -179,7 +212,7 @@ def stylesheet(dark=None, native=None, glass=False) -> str:
     QToolButton#{name}::menu-indicator {{ image: none; }}
     """ for name in ("open", "save"))
     if native:
-        return css + "QMainWindow, QStatusBar, QSplitter { background: palette(base); }"
+        return css + "QMainWindow, QStatusBar, QSplitter { background: palette(window); }"
     font = font_family()
     fixed = QtGui.QFontDatabase.systemFont(QtGui.QFontDatabase.SystemFont.FixedFont).family()
     return f"""
@@ -254,7 +287,7 @@ def stylesheet(dark=None, native=None, glass=False) -> str:
     QCheckBox#switch::indicator:checked:disabled {{ image: url("{a['on-disabled']}"); }}
 
     /* tabs: a segmented control in the middle of a bar; a lone one is a title */
-    QTabWidget::pane {{ border: none; border-top: 1px solid {c['border']}; background: {c['surface']}; }}
+    QTabWidget::pane {{ border: none; border-top: 1px solid {c['border']}; background: {c['window']}; }}
     QTabWidget::tab-bar {{ alignment: center; }}
     QTabBar {{ background: transparent; qproperty-drawBase: 0; }}
     QTabBar::tab {{
@@ -287,6 +320,15 @@ def stylesheet(dark=None, native=None, glass=False) -> str:
     """
 
 
+def _switch(app):
+    """The system went from light to dark, or back."""
+    from difmapy.plots.base import recolor_windows
+
+    apply(app)
+    # Not at once: Qt tells of the change before the native palette has its new colours.
+    QtCore.QTimer.singleShot(0, recolor_windows)
+
+
 #: Whether the last sheet applied keeps a glass window see-through.
 _GLASS = False
 
@@ -303,7 +345,7 @@ def apply(app=None, glass=None) -> str:
     app.setStyleSheet(css)
     if not getattr(app, "_difmapy_follows_scheme", False):
         try:
-            app.styleHints().colorSchemeChanged.connect(lambda *_: apply(app))
+            app.styleHints().colorSchemeChanged.connect(lambda *_: _switch(app))
             app._difmapy_follows_scheme = True
         except AttributeError:  # Qt < 6.5: no live switching
             pass

@@ -389,6 +389,19 @@ edit.rs; obshift.c/resoff.c → geom.rs; clphs.c → closure.rs.
   would stop dark mode following the system). Light and dark follow `styleHints().colorSchemeChanged` (connected once in
   `apply`) - not a palette-change event handler, which re-fires on the
   palette the sheet itself sets.
+- **The plots' colours follow the appearance** (the user, 2026-12-23:
+  dark background and white fonts in dark mode, the window's own
+  background in light mode): only through `style.plot_colors()` - as
+  `self._colors` in a `PlotWindow`, whose canvas is `self._canvas()` -
+  and `gradient_colors`, never a literal colour that depends on the
+  background. `recolor()` switches an open plot without touching its
+  view, colour range or `_revision`; one that keeps its panels across a
+  `refresh` recolours them in `_redraw`. Image files and notebooks are
+  drawn on white inside `_on_paper()`.
+- **In the macOS app Python's garbage collector runs on the main thread
+  only** (`Session.start`, pyqtgraph's `GarbageCollector`): set off on
+  the worker thread it destroyed discarded plot items there, and Qt
+  crashed later in `activateTimers`.
 - **Both graphical interfaces run `difmapy/commands.py`** (2026-12-23):
   the fields as text in, `UserError` for a refusal, the method, and what
   it prints; also `SAVERS`, `fields()` (the imaging setup as text) and

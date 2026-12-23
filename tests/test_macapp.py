@@ -37,7 +37,9 @@ def session(monkeypatch):
         for name in macapp._COMMANDS})
     # Session.start puts the plots in window mode, as the app needs; the rest of the suite expects its own.
     monkeypatch.setattr(base, "_MODE", base._MODE)
+    s.start()
     yield s
+    s._stop_collector()
     for panel in (*s.panels.values(), s.console):
         if panel is not None:
             panel.close()
@@ -96,6 +98,27 @@ def test_load_on_the_worker_then_finish(session, uvfits_file):
                                                "cell": "0.25"}
     assert s["save_names"]["model"] == os.path.splitext(s["filename"])[0] + ".mod"
     json.dumps(s)  # all plain JSON
+
+
+def test_plots_are_freed_on_the_main_thread_only(session, uvfits_file):
+    """What the worker does must not set off Python's collector there: it would destroy the plots thrown away, which belong to Qt's thread, and crash the app."""
+    import gc
+
+    load(session, uvfits_file)
+    session._panel("time").setCurrentIndex(2)
+    ran = []
+    gc.callbacks.append(lambda phase, _info: ran.append(threading.current_thread() is threading.main_thread()))
+    try:
+        for _ in range(3):
+            session.panels["time"].current_plot().refresh()   # throws every panel of the page away
+            load(session, uvfits_file)
+        assert not gc.isenabled() and not ran
+        session._collector.check()
+        assert ran and all(ran)
+    finally:
+        gc.callbacks.pop()
+    call("shutdown")
+    assert gc.isenabled()
 
 
 def test_load_refusals(session, tmp_path):

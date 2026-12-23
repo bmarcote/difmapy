@@ -7,7 +7,6 @@ import pyqtgraph as pg
 from pyqtgraph.Qt import QtCore
 
 from difmapy.plots.base import (
-    FLAG_COLOR,
     EditHistory,
     FastScatter,
     FluxAxis,
@@ -59,8 +58,7 @@ class _MultiPanel(PlotWindow):
         #: (plot, default y range) of every panel on the current page,
         #: for the z key and for x-axis sharing.
         self._plots: list = []
-        self.glw = pg.GraphicsLayoutWidget()
-        self.glw.setBackground("w")
+        self.glw = self._canvas()
         self.setCentralWidget(self.glw)
         self.statusBar().showMessage("n: next page | p: previous page | h: help")
         self.refresh()
@@ -193,7 +191,7 @@ class CpPlot(_MultiPanel):
                 if np.isfinite(m).any():
                     p.addItem(
                         FastScatter(
-                            t, m, size=5, symbol="+", pen=pg.mkPen(200, 30, 30), brush=None
+                            t, m, size=5, symbol="+", pen=pg.mkPen(*self._colors["model"]), brush=None
                         )
                     )
         self._share_x_axis()
@@ -222,8 +220,7 @@ class TPlot(PlotWindow):
         super().__init__("difmapy tplot")
         self.obs = obs
         self.history = EditHistory(obs)
-        self.glw = pg.GraphicsLayoutWidget()
-        self.glw.setBackground("w")
+        self.glw = self._canvas()
         self.setCentralWidget(self.glw)
         self.plot = None
         self._times = None
@@ -503,7 +500,7 @@ class CorPlot(_MultiPanel):
                         p.addItem(
                             FastScatter(
                                 times[marks], y0[marks], size=7, symbol="x",
-                                pen=pg.mkPen(*FLAG_COLOR, width=1.5), brush=None,
+                                pen=pg.mkPen(*self._colors["flag"], width=1.5), brush=None,
                             )
                         )
                     for m, flagged, vals in ((good, False, y), (removed, True, y0)):
@@ -661,8 +658,7 @@ class SpecPlot(PlotWindow):
         self.tmin = parse_time(tmin, "s")
         self.tmax = parse_time(tmax, "s")
         self.xaxis = xaxis
-        self.glw = pg.GraphicsLayoutWidget()
-        self.glw.setBackground("w")
+        self.glw = self._canvas()
         self.setCentralWidget(self.glw)
         self._plots = []
         self.refresh()
@@ -913,7 +909,7 @@ class PossmPlot(_MultiPanel):
                     ax.setStyle(showValues=False)
                     ax.setWidth(INNER_AXIS_WIDTH)
                 if key == "amp":
-                    p.setTitle(f"{names[a]}-{names[b]}", size="9pt", color="#222")
+                    p.setTitle(f"{names[a]}-{names[b]}", size="9pt", color=self._colors["ink"])
                     p.layout.setRowFixedHeight(0, TITLE_HEIGHT)
                 else:
                     p.setYRange(-180, 180, padding=0)

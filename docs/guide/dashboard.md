@@ -141,6 +141,12 @@ own style, and `$DIFMAPY_GLASS=1` puts the window on a glass background on
 macOS. The UV range and taper are set in the sidebar only: the map panel
 goes without the fields a standalone `mapplot()` has above its image.
 
+The plots have the background of the window they are in: in the dark
+appearance a dark one, with white labels, light frames and the darkest
+data colours lightened. They change with the system while they are open.
+What is written by `savefig()` or shown in a notebook is always drawn dark
+on white, whatever the appearance of the window.
+
 ## The macOS app
 
 ```sh

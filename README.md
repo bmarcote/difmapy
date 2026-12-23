@@ -855,7 +855,8 @@ dashboard becomes the prompt's `obs`.
 On GNU/Linux and from a terminal on macOS the window is drawn to look
 like the macOS app, whose own controls are native
 (`$DIFMAPY_STYLE=native` leaves them to the platform elsewhere too), and
-follows the system's light or dark appearance.
+follows the system's light or dark appearance, the plots included; the
+files `savefig()` writes are always on white.
 
 ### Editing self-calibration solutions
 

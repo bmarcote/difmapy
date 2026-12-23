@@ -164,7 +164,7 @@ class MapPlot(PlotWindow):
         lay.setContentsMargins(0, 0, 0, 0)
         lay.setSpacing(0)
         lay.addWidget(self._make_controls(), 0)
-        self.glw = pg.GraphicsLayoutWidget()
+        self.glw = self._canvas()
         lay.addWidget(self.glw, 1)
         # The footnote: the main shortcuts, always visible, so that the
         # window explains itself without pressing "h".
@@ -174,7 +174,6 @@ class MapPlot(PlotWindow):
         self.footer.setObjectName("footer")
         lay.addWidget(self.footer, 0)
         self.setCentralWidget(central)
-        self.glw.setBackground("w")
         self.plot = self.glw.addPlot(row=0, col=0)
         # pyqtgraph has a title ask for its whole length: a long one kept the map wider than a small panel, with the colour bar out of sight. Instead of asking, it takes a size that fits, and the map has what the histogram beside it can spare.
         self.plot.titleLabel.updateMin = self._fit_title
@@ -207,6 +206,7 @@ class MapPlot(PlotWindow):
         frame_panels([self.hist])
         self.hist.getAxis("left").setStyle(showValues=False)
         self.hist.setMaximumWidth(170)
+        self._recolor_axes()  # those of the colour bar, too
         self._hist_items = []
 
         self.plot.scene().sigMouseMoved.connect(self._mouse_moved)
@@ -557,11 +557,20 @@ class MapPlot(PlotWindow):
         label.item.setScale(scale)
         label.item.setPos(label.rect().center() - scale * label.item.boundingRect().center())
 
+    def _set_title(self, data):
+        self.plot.setTitle(self._title(data), size="11pt", color=self._colors["ink"])
+
+    def _redraw(self):
+        # Not a refresh, which would undo the range chosen on the colour bar.
+        self._recolor_axes()
+        self._set_title(self.img.image)
+        self._update_histogram()
+
     def refresh(self):
         self._sync_weighting()
         self._sync_uv()
         data = np.asarray(self._image_data())
-        self.plot.setTitle(self._title(data), size="11pt", color="#222")
+        self._set_title(data)
         ex = abs(self.obs.extent[0])
         ey = abs(self.obs.extent[3])
         self.img.setImage(data, autoLevels=False)
@@ -629,7 +638,7 @@ class MapPlot(PlotWindow):
         centres = 0.5 * (edges[:-1] + edges[1:])
         logn = np.log10(counts + 1.0)
         curve = pg.PlotCurveItem(
-            x=logn, y=centres, pen=pg.mkPen((60, 60, 60), width=1.5),
+            x=logn, y=centres, pen=pg.mkPen(self._colors["ink"], width=1.5),
         )
         self.hist.addItem(curve)
         self._hist_items.append(curve)
@@ -643,11 +652,11 @@ class MapPlot(PlotWindow):
             model = amp * np.exp(-0.5 * ((centres - noise["mean"]) / rms) ** 2)
             gauss = pg.PlotCurveItem(
                 x=np.log10(model + 1.0), y=centres,
-                pen=pg.mkPen(*MODEL_COLOR, width=1.5),
+                pen=pg.mkPen(*self._colors["model"], width=1.5),
             )
             self.hist.addItem(gauss)
             self._hist_items.append(gauss)
-            self.hist.setTitle(f"rms {rms:.3g}", size="8pt", color="#333")
+            self.hist.setTitle(f"rms {rms:.3g}", size="8pt", color=self._colors["ink"])
         self.hist.setYRange(lo, hi, padding=0)
 
     # ------------------------------------------------------------------

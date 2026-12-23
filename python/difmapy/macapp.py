@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import ctypes
 import functools
+import gc
 import json
 import os
 import sys
@@ -81,6 +82,8 @@ class Session:
         self.hosts = set()
         #: pane -> index of the plot shown
         self.selection = {}
+        #: What frees plots that are no longer used, on the main thread only (`start`).
+        self._collector = None
 
     # ---- the Qt guest and the panes (main thread) -----------------------
 
@@ -90,7 +93,19 @@ class Session:
 
         ensure_app(plugin=True)
         set_mode("window")
+        if self._collector is None:
+            # Plots are thrown away in cycles of references, for Python's collector to find - on the worker thread as well, where it would destroy what belongs to Qt's thread: a crash. So it runs on this one, on a timer.
+            from pyqtgraph.util.garbage_collector import GarbageCollector
+
+            self._collector = GarbageCollector()
         return self.state()
+
+    def _stop_collector(self):
+        """Leave the collector to Python again."""
+        if self._collector is not None:
+            self._collector.timer.stop()
+            self._collector = None
+            gc.enable()
 
     def _panel(self, pane):
         """The widget of `pane`, made when first asked for: a panel of plots, or the Python session."""
@@ -226,6 +241,7 @@ class Session:
             self.console.deleteLater()  # along with the plot windows
             self.console = None
         close_all_windows()
+        self._stop_collector()
         for stream in (sys.stdout, sys.stderr):
             try:
                 stream.flush()

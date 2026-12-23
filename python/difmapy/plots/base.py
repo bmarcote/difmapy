@@ -18,6 +18,7 @@ Flag edits are applied to the underlying data immediately (difmap behaviour) and
 from __future__ import annotations
 
 import atexit
+import contextlib
 import functools
 import math
 import os
@@ -27,6 +28,7 @@ import numpy as np
 import pyqtgraph as pg
 from pyqtgraph.Qt import QtCore, QtGui, QtWidgets
 
+from difmapy.plots import style
 from difmapy.units import FLUX_UNITS
 
 IF_COLORS = [
@@ -34,14 +36,15 @@ IF_COLORS = [
     (140, 86, 75), (227, 119, 194), (127, 127, 127), (188, 189, 34),
     (23, 190, 207), (214, 39, 40),
 ]
+#: rubber bands of the selections that flag and unflag
 FLAG_COLOR = (220, 40, 40)
 UNFLAG_COLOR = (40, 160, 40)
 #: rubber band of a smart-flag (Shift+S) selection
 SMART_COLOR = (230, 140, 0)
 HIGHLIGHT_COLOR = (255, 140, 0)
+#: The model on a map; elsewhere, and whatever else depends on the background, `style.plot_colors`.
 MODEL_COLOR = (214, 30, 30)
-#: The frame drawn round the panels of one baseline (vplot, possm).
-FRAME_COLOR = (30, 30, 30)
+#: Width of the frame drawn round the panels of one baseline (vplot, possm).
 FRAME_WIDTH = 2.5
 #: Width of the (label-less) right axis that carries a frame's right
 #: side. Every panel of a page gets one, framed or not, so their plot
@@ -164,8 +167,6 @@ def ensure_app(plugin=False):
             # on the host's Dock tile.
             _GUEST_APP = QtWidgets.QApplication(["difmapy"])
         app = pg.mkQApp("difmapy")
-        from difmapy.plots import style
-
         # pyqtgraph puts every Qt 6 application on the Fusion style and
         # its own icon. Fusion is the base the style sheet is
         # drawn on (GNU/Linux, and the terminal on macOS); in the macOS
@@ -184,8 +185,12 @@ def ensure_app(plugin=False):
     return app
 
 
+#: In the dark appearance, colours less bright than this (of 255) are mixed with white until they are not.
+MIN_BRIGHTNESS = 120
+
+
 def gradient_colors(n, name="viridis", lo=0.0, hi=0.88):
-    """`n` colours sampled evenly from a perceptual colour map.
+    """`n` colours sampled evenly from a perceptual colour map, all of them brought out from a dark background if that is what the plots have.
 
     Used to colour points by spectral window, where the ordering of the IFs is meaningful and a gradient reads better than arbitrary hues.
     """
@@ -193,9 +198,17 @@ def gradient_colors(n, name="viridis", lo=0.0, hi=0.88):
     try:
         cmap = pg.colormap.get(name)
         lut = cmap.getLookupTable(lo, hi, n, alpha=False)
-        return [tuple(int(v) for v in row[:3]) for row in lut]
+        colors = [tuple(int(v) for v in row[:3]) for row in lut]
     except Exception:  # pragma: no cover - colormap missing
-        return [IF_COLORS[i % len(IF_COLORS)] for i in range(n)]
+        colors = [IF_COLORS[i % len(IF_COLORS)] for i in range(n)]
+    return [_brighten(c) for c in colors] if style.is_dark() else colors
+
+
+def _brighten(color):
+    r, g, b = color
+    brightness = 0.2126 * r + 0.7152 * g + 0.0722 * b
+    white = max(0.0, (MIN_BRIGHTNESS - brightness) / (255 - brightness))
+    return tuple(round(v + white * (255 - v)) for v in color)
 
 
 # ----------------------------------------------------------------------
@@ -563,6 +576,13 @@ def _x_extent(boxes):
     return lo, hi
 
 
+def recolor_windows():
+    """The colours of the appearance there is now, light or dark, for every plot there is."""
+    for win in list(_OPEN_WINDOWS):
+        if _alive(win):
+            win.recolor()
+
+
 class PlotWindow(QtWidgets.QMainWindow):
     """Base window: a key legend on ``h`` and closing on ``q``.
 
@@ -625,7 +645,7 @@ class PlotWindow(QtWidgets.QMainWindow):
         """
         if width or height:
             self.resize(int(width or self.width()), int(height or self.height()))
-        was_visible = self.isVisible()
+        was_visible, was_hidden = self.isVisible(), self.isHidden()
         if not was_visible:
             self.setAttribute(QtCore.Qt.WidgetAttribute.WA_DontShowOnScreen, True)
             self.show()
@@ -636,33 +656,37 @@ class PlotWindow(QtWidgets.QMainWindow):
             return self.grab().toImage()
         finally:
             if not was_visible:
-                self.hide()
+                # One in a tab that is not on show was not hidden itself, or it would be missing when the tab is.
+                self.setHidden(was_hidden)
                 self.setAttribute(QtCore.Qt.WidgetAttribute.WA_DontShowOnScreen, False)
 
     def to_png(self, width=None, height=None) -> bytes:
-        """The plot as PNG image data."""
+        """The plot as PNG image data, drawn as for a page (`_on_paper`)."""
         buf = QtCore.QBuffer()
         buf.open(QtCore.QIODevice.OpenModeFlag.WriteOnly)
-        self.render(width, height).save(buf, "PNG")
+        with self._on_paper():
+            image = self.render(width, height)
+        image.save(buf, "PNG")
         return bytes(buf.data())
 
     def savefig(self, path, width=None, height=None):
-        """Write the plot to an image file, its format taken from the extension (.png, .jpg, ...).
+        """Write the plot to an image file, its format taken from the extension (.png, .jpg, ...). It is drawn on white, also from a window in the dark appearance.
 
         On a paged plot (vplot, cpplot, corplot, fplot) a `path` containing ``{page}`` writes every page, numbered from 1, and returns the list of files; otherwise the file written is returned.
         """
         path = os.fspath(path)
-        if "{page}" in path and hasattr(self, "set_page"):
-            start, written = self.page, []
-            try:
-                for i in range(self.npages):
-                    self.set_page(i)
-                    written.append(self._write_image(
-                        path.replace("{page}", str(i + 1)), width, height))
-            finally:
-                self.set_page(start)
-            return written
-        return self._write_image(path, width, height)
+        with self._on_paper():
+            if "{page}" in path and hasattr(self, "set_page"):
+                start, written = self.page, []
+                try:
+                    for i in range(self.npages):
+                        self.set_page(i)
+                        written.append(self._write_image(
+                            path.replace("{page}", str(i + 1)), width, height))
+                finally:
+                    self.set_page(start)
+                return written
+            return self._write_image(path, width, height)
 
     def _write_image(self, path, width, height):
         parent = os.path.dirname(path)
@@ -686,6 +710,73 @@ class PlotWindow(QtWidgets.QMainWindow):
 
     def __repr__(self):
         return f"<{self.windowTitle()}>"
+
+    # ---- colours --------------------------------------------------------
+
+    #: The colours it is drawn in (`style.plot_colors`).
+    _colors = None
+
+    def _canvas(self):
+        """The widget to draw in, on the background the plots have."""
+        self._colors = style.plot_colors()
+        glw = pg.GraphicsLayoutWidget()
+        glw.setBackground(self._colors["background"])
+        return glw
+
+    def recolor(self):
+        """Take on the colours of the appearance there is now, light or dark, if they are others than those it is drawn in."""
+        if self._colors is None:  # no plot of its own (the dashboard)
+            return
+        before, self._colors = self._colors, style.plot_colors()
+        if self._colors["background"] != before["background"]:
+            self.glw.setBackground(self._colors["background"])
+        if self._colors["ink"] != before["ink"]:
+            revision = getattr(self, "_revision", 0)
+            self._redraw()
+            self._revision = revision  # the same plot
+        if self._help is not None:
+            self.toggle_help()
+            self.toggle_help()
+
+    def _redraw(self):
+        """Draw everything again in the colours there are now, and keep the view."""
+        boxes = self.view_boxes()
+        views = [vb.viewRange() for vb in boxes]
+        self.refresh()
+        new = self.view_boxes()
+        if len(new) == len(boxes):
+            for vb, old, (x, y) in zip(new, boxes, views):
+                # A linked axis follows the one it is linked to.
+                if vb is not old and vb.linkedView(vb.XAxis) is None:
+                    vb.setXRange(*x, padding=0)
+                if vb is not old and vb.linkedView(vb.YAxis) is None:
+                    vb.setYRange(*y, padding=0)
+
+    def _recolor_axes(self):
+        """The colours there are now for the axes of plots that are kept."""
+        c = self._colors
+        for plot in self.glw.ci.items:
+            line = c["text"] if isinstance(plot, pg.ColorBarItem) else c["ink"]
+            for entry in plot.axes.values():
+                axis = entry["item"]
+                axis.setPen(pg.mkPen(line, width=axis.pen().widthF()))
+                axis.setTickPen(pg.mkPen(line))
+                axis.setTextPen(pg.mkPen(c["text"]))
+
+    @contextlib.contextmanager
+    def _on_paper(self):
+        """Meanwhile, the plot is drawn as for a page, light and on white, whatever the appearance of the window: for image files and notebooks."""
+        dark = style.is_dark()
+        with style.paper():
+            self.recolor()
+            if dark:  # what is around the plot, too
+                self.setStyleSheet(style.stylesheet())
+            try:
+                yield
+            finally:
+                if dark:
+                    self.setStyleSheet("")
+        self.recolor()
 
     # ---- axis ranges and reloading ------------------------------------
 
@@ -788,10 +879,9 @@ class PlotWindow(QtWidgets.QMainWindow):
             return False
         lbl = QtWidgets.QLabel(self.help_text(), self)
         lbl.setTextFormat(QtCore.Qt.TextFormat.RichText)
-        lbl.setStyleSheet(
-            "background: rgba(255,255,255,238); color: #111;"
-            "border: 1px solid #888; padding: 12px;"
-        )
+        c = style.palette()
+        lbl.setStyleSheet(f"background: {c['group']}; color: {c['text']};"
+                          f"border: 1px solid {c['faint']}; border-radius: 8px; padding: 12px;")
         lbl.adjustSize()
         self._help = lbl
         self._place_help()
@@ -1031,8 +1121,7 @@ class FlagPlotBase(PlotWindow):
         central = QtWidgets.QWidget()
         lay = QtWidgets.QHBoxLayout(central)
         lay.setContentsMargins(0, 0, 0, 0)
-        self.glw = pg.GraphicsLayoutWidget()
-        self.glw.setBackground("w")
+        self.glw = self._canvas()
         lay.addWidget(self.glw, 1)
         self._legend_box = None
         if legend:
@@ -1056,16 +1145,27 @@ class FlagPlotBase(PlotWindow):
         for i, label in enumerate(self.colors.labels):
             cb = QtWidgets.QCheckBox(label)
             cb.setChecked(True)
-            r, g, b = self.colors.colors[i % len(self.colors.colors)]
-            cb.setStyleSheet(f"color: rgb({r},{g},{b}); font-weight: bold;")
             cb.stateChanged.connect(
                 lambda state, k=i: self._toggle_group(k, bool(state))
             )
             v.addWidget(cb)
             self._checks.append(cb)
         v.addStretch(1)
+        self._color_legend()
         self._legend_box = box
         return box
+
+    def _color_legend(self):
+        for i, cb in enumerate(self._checks):
+            r, g, b = self.colors.colors[i % len(self.colors.colors)]
+            cb.setStyleSheet(f"color: rgb({r},{g},{b}); font-weight: bold;")
+
+    def _redraw(self):
+        self.colors = ColorScheme.of(self.obs, self.colors.name)
+        if self._legend_box is not None:
+            self._color_legend()
+        self._recolor_axes()
+        self.refresh()
 
     def _toggle_group(self, key, on):
         if on:
@@ -1160,7 +1260,7 @@ class FlagPlotBase(PlotWindow):
                         panel,
                         FastScatter(
                             d["x"][m], y[m], size=6, symbol="x",
-                            pen=pg.mkPen(*FLAG_COLOR), brush=None,
+                            pen=pg.mkPen(*self._colors["flag"]), brush=None,
                         ),
                     )
             self._decorate(panel, d, sub, good)
@@ -1199,7 +1299,7 @@ class FlagPlotBase(PlotWindow):
                     panel,
                     FastScatter(
                         d["x"][m], model[m], size=2.5, pen=None,
-                        brush=pg.mkBrush(*MODEL_COLOR, 220),
+                        brush=pg.mkBrush(*self._colors["model"], 220),
                     ),
                 )
 
@@ -1484,7 +1584,7 @@ BREAK_BRUSH = (120, 120, 120, 45)
 TICK_LENGTH = -7
 
 
-def frame_panels(plots, color=FRAME_COLOR, width=FRAME_WIDTH, yticks=True):
+def frame_panels(plots, width=FRAME_WIDTH, yticks=True):
     """Give a stack of panels that belong together - the amplitude and phase panels of one baseline, or a single plot - the look every difmapy plot shares: a heavy outer frame, no grid, and ticks, major and minor, pointing inwards on all four sides (the top and right ones mirroring the bottom and left, without labels).
 
     `plots` are the PlotItems of the group, top to bottom. The frame is made of their axis lines: both y axes of every panel, the top axis of the first and the bottom axis of the last; the line between two panels of the group stays thin. Every panel gets a label-less right axis of `RIGHT_AXIS_WIDTH`, so that the plot areas of a page keep the same width.
@@ -1493,8 +1593,6 @@ def frame_panels(plots, color=FRAME_COLOR, width=FRAME_WIDTH, yticks=True):
     ----------
     plots : list of pyqtgraph.PlotItem
         The panels, top to bottom.
-    color : tuple, default FRAME_COLOR
-        RGB of the frame and the ticks.
     width : float, default FRAME_WIDTH
         Width of the frame lines, in pixels.
     yticks : bool, default True
@@ -1502,12 +1600,13 @@ def frame_panels(plots, color=FRAME_COLOR, width=FRAME_WIDTH, yticks=True):
     """
     if not plots:
         return
-    heavy = pg.mkPen(*color, width=width)
-    thin = pg.mkPen(*color, width=1)
-    tick = pg.mkPen(*color, width=1)
+    colors = style.plot_colors()
+    heavy = pg.mkPen(colors["ink"], width=width)
+    thin = pg.mkPen(colors["ink"], width=1)
+    tick = pg.mkPen(colors["ink"], width=1)
+    text = pg.mkPen(colors["text"])
 
     def dress(axis, outline, ticks=True):
-        text = axis.textPen()
         axis.setPen(heavy if outline else thin)
         axis.setTickPen(tick)
         axis.setTextPen(text)
