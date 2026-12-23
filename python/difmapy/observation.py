@@ -2597,11 +2597,10 @@ class Observation:
         -----
         The gains, baseline corrections and any shift are applied before averaging, and the new observation starts uncalibrated, with this one's selection, imaging setup and windows.
         """
-        from difmapy.average import uvaver
-
-        secs = parse_time(aver_time, "s")
-        new = self._derived(uvaver(self._core, secs, bool(doscatter)))
-        new._aver_time = float(secs)
+        secs = float(parse_time(aver_time, "s"))
+        core, rows = self._core.uvaver(secs, bool(doscatter))
+        new = self._derived(core, rows=rows)
+        new._aver_time = secs
         return new
 
     def chanaver(self, nchan=None, channels=None):
@@ -2623,14 +2622,15 @@ class Observation:
         -----
         As with `uvaver`, the calibrated data are averaged and the new observation starts uncalibrated; the channel selection is reset to all (averaged) channels, keeping the Stokes selection.
         """
-        from difmapy.average import chanaver
-
+        n = 0 if nchan is None or str(nchan).lower() == "all" else int(nchan)
         chlist = [(int(a), int(b)) for a, b in (channels or [])]
-        return self._derived(chanaver(self._core, nchan, chlist or None),
-                             same_channels=False)
+        if n < 0 or any(a < 0 or b < 0 for a, b in chlist):
+            raise ValueError(f"the number of channels ({nchan}) and the channel ranges ({channels}) cannot be negative")
+        core, chans = self._core.chanaver(n, chlist)
+        return self._derived(core, chans=chans)
 
-    def _derived(self, core, same_channels=True):
-        """A new observation around `core` - made from this one's data by averaging - with this one's imaging setup, windows, selection and provenance.
+    def _derived(self, core, rows=None, chans=None):
+        """A new observation around `core` - made from this one's data by averaging - with this one's imaging setup, windows, selection and provenance. `rows` or `chans` say into which row or channel of it (-1: none) each of this one's went.
 
         The rows (time averaging) or channels (frequency averaging) no longer map one-to-one onto the source file's, so `_ms_origin` is not carried over. What is: the calibration provenance (`_cal_origin`: antennas, IFs, field - enough for calibration tables and for `save` to build a new MS), and the trace of which MS rows and channels each averaged sample came from (`_ms_avg_origin`, see `_trace_averaging`), which `save_flags` uses.
         """
@@ -2645,9 +2645,7 @@ class Observation:
         new._aver_time = self._aver_time
         new._chan_origin = self._chan_origin
         new._orig_if_nchan = self._orig_if_nchan
-        step = getattr(core, "_avg_chan_map", None)
-        if step is not None:
-            step = np.asarray(step)
+        if chans is not None:
             prev = self._chan_origin
             if prev is None:
                 idx = np.arange(self._core.nctotal)
@@ -2655,11 +2653,11 @@ class Observation:
                 new._orig_if_nchan = list(self.nchan)
             origin = np.zeros((core.nctotal, 2), dtype=np.int64)
             for k in range(core.nctotal):
-                src = np.nonzero(step == k)[0]
+                src = np.nonzero(chans == k)[0]
                 if src.size:
                     origin[k] = (prev[src[0], 0], prev[src[-1], 1])
             new._chan_origin = origin
-        self._trace_averaging(core)
+        self._trace_averaging(core, rows, chans)
         # Flags set before this averaging are folded into the averaged
         # data; from here on, "new" flags are counted from this state.
         new._flags_at_load = np.array(core.flags(), copy=True)
@@ -2675,19 +2673,16 @@ class Observation:
         new.windows = list(self.windows)
         try:
             sel = self._core.selection()
-            chans = [tuple(r) for r in sel["chlist"]] if same_channels else None
-            new.select(sel["stokes"], channels=chans)
+            new.select(sel["stokes"], channels=[tuple(r) for r in sel["chlist"]] if chans is None else None)
         except RuntimeError:
             pass
         return new
 
-    def _trace_averaging(self, core):
+    def _trace_averaging(self, core, rows=None, chans=None):
         """Record, on an averaged `core`, which rows and channels of the Measurement Set each of its samples was made from.
 
-        `uvaver`/`chanaver` leave the map of their own step on the new core; this composes it with the map so far (the identity for data straight from the MS), so that any chain of averagings can be traced back - which is what lets `save_flags` put a flag set on an averaged sample onto every original sample behind it.
+        `rows` and `chans` are the maps of the step just done; this composes them with the map so far (the identity for data straight from the MS), so that any chain of averagings can be traced back - which is what lets `save_flags` put a flag set on an averaged sample onto every original sample behind it.
         """
-        row_step = core.__dict__.pop("_avg_row_map", None)
-        chan_step = core.__dict__.pop("_avg_chan_map", None)
         prev = getattr(self._core, "_ms_avg_origin", None)
         if prev is None:
             origin = getattr(self._core, "_ms_origin", None)
@@ -2701,12 +2696,11 @@ class Observation:
                 "chan_map": np.arange(self._core.nctotal, dtype=np.int64),
             }
         new = dict(prev)
-        if row_step is not None:
-            new["row_map"] = np.asarray(row_step)[prev["row_map"]]
-        if chan_step is not None:
+        if rows is not None:
+            new["row_map"] = np.asarray(rows, dtype=np.int64)[prev["row_map"]]
+        if chans is not None:
             cm = prev["chan_map"]
-            new["chan_map"] = np.where(
-                cm >= 0, np.asarray(chan_step)[np.maximum(cm, 0)], -1)
+            new["chan_map"] = np.where(cm >= 0, chans[np.maximum(cm, 0)], -1)
         core._ms_avg_origin = new
 
     def copy(self) -> "Observation":

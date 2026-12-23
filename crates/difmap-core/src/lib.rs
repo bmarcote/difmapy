@@ -6,11 +6,13 @@
 //! FLAG array, so all edits are reversible) and calibrations are
 //! stored separately and composed on the fly.
 
+pub mod average;
 pub mod clean;
 pub mod closure;
 pub mod edit;
 pub mod geom;
 pub mod grid;
+pub mod medians;
 pub mod model;
 pub mod modelfit;
 pub mod obs;
@@ -19,6 +21,7 @@ pub mod selfcal;
 pub mod stokes;
 pub mod stream;
 
+pub use average::{chanaver, uvaver, RowCalibrator};
 pub use clean::{clean, map_stats, restore, CleanResult, Window};
 pub use closure::{closure_phases, sampling, spectrum, ClosureSeries, Spectrum};
 pub use edit::{edit, edit_rows, EditSelection};

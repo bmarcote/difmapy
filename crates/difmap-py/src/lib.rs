@@ -5,11 +5,13 @@
 //! models, and the latest map/beam. The Python package `difmapy`
 //! wraps this in a friendlier high-level API.
 
+use difmap_core::average::{chanaver, uvaver, RowCalibrator};
 use difmap_core::clean::{clean, map_stats, restore, Window};
 use difmap_core::closure::{closure_phases, sampling, spectrum};
 use difmap_core::edit::{edit, edit_rows, EditSelection};
 use difmap_core::geom::{clroff, resoff, shift, unshift};
 use difmap_core::grid::{invert, InvertPars, MapBeam, MapGeom};
+use difmap_core::medians::{self, Estimators};
 use difmap_core::model::{
     add_to_stream_model, clear_models, full_model_vis, merge_model, partition_variable_model,
     recompute_stream_model, CmpType, ModComp,
@@ -19,13 +21,14 @@ use difmap_core::obs::{Antenna, IfBand, Observation, Source};
 use difmap_core::selfcal::{selfcal, SelfcalPars};
 use difmap_core::stokes::{Cvis, Stokes};
 use difmap_core::stream::Stream;
-use numpy::{PyArray3, PyArrayMethods, 
-    Complex32, IntoPyArray, PyArray1, PyArray2, PyReadonlyArray1, PyReadonlyArray2,
-    PyReadonlyArray3,
+use numpy::{
+    Complex32, IntoPyArray, PyArray1, PyArray2, PyArray3, PyArrayMethods, PyReadonlyArray1,
+    PyReadonlyArray2, PyReadonlyArray3,
 };
 use pyo3::exceptions::{PyRuntimeError, PyValueError};
 use pyo3::prelude::*;
 use pyo3::types::{PyDict, PyList};
+use rayon::prelude::*;
 
 fn val_err<E: std::fmt::Display>(e: E) -> PyErr {
     PyValueError::new_err(e.to_string())
@@ -40,6 +43,29 @@ fn run_err<E: std::fmt::Display>(e: E) -> PyErr {
 struct CoreObservation {
     ob: Observation,
     mb: Option<MapBeam>,
+    /// Counts the changes of the data or the model.
+    revision: u64,
+}
+
+impl CoreObservation {
+    fn around(ob: Observation) -> Self {
+        CoreObservation { ob, mb: None, revision: 0 }
+    }
+
+    /// The data or the model changed: the current map is out of date.
+    fn changed(&mut self) {
+        self.mb = None;
+        self.revision += 1;
+    }
+
+    /// Bring the selected data up to date with the gain table.
+    fn recalibrate(&mut self) {
+        let mut stream = self.ob.stream.take();
+        if let Some(s) = stream.as_mut() {
+            s.apply_calibration(&self.ob);
+        }
+        self.ob.stream = stream;
+    }
 }
 
 fn comp_to_tuple(c: &ModComp) -> (i32, f32, f32, f32, f32, f32, f32, f32, f32) {
@@ -173,14 +199,11 @@ impl CoreObservation {
                 "vis shape [{nrow},{nctotal},{npol}] does not match IFs/pols"
             )));
         }
-        let mut cvis: Vec<Cvis> = Vec::with_capacity(nrow * nctotal * npol);
-        for ((_, v), (_, w)) in visarr.indexed_iter().zip(wtarr.indexed_iter()) {
-            cvis.push(Cvis {
-                re: v.re,
-                im: v.im,
-                wt: *w,
-            });
-        }
+        let sample = |(v, w): (&Complex32, &f32)| Cvis { re: v.re, im: v.im, wt: *w };
+        let cvis: Vec<Cvis> = match (visarr.as_slice(), wtarr.as_slice()) {
+            (Some(v), Some(w)) => v.par_iter().zip(w).map(sample).collect(),
+            _ => visarr.iter().zip(wtarr.iter()).map(sample).collect(),
+        };
         // Explicit FLAG column; if absent, negative weights are taken
         // to mean "flagged" (legacy difmap/UVFITS convention).
         let flags: Vec<bool> = match &flag {
@@ -213,7 +236,7 @@ impl CoreObservation {
             ref_mjd,
         )
         .map_err(val_err)?;
-        Ok(CoreObservation { ob, mb: None })
+        Ok(CoreObservation::around(ob))
     }
 
     // ---------------- header/introspection ----------------
@@ -229,6 +252,12 @@ impl CoreObservation {
     #[getter]
     fn dec(&self) -> f64 {
         self.ob.source.dec
+    }
+    /// How many times the data or the model have been changed: the same
+    /// number again means that nothing has.
+    #[getter]
+    fn revision(&self) -> u64 {
+        self.revision
     }
     /// Equinox of `ra`/`dec` (2000.0 for J2000).
     #[getter]
@@ -349,7 +378,7 @@ impl CoreObservation {
             recompute_stream_model(&mut self.ob);
             Ok(())
         })?;
-        self.mb = None;
+        self.changed();
         Ok(())
     }
 
@@ -569,6 +598,7 @@ impl CoreObservation {
         // image plane), so it stays valid for the next clean.
         self.ob.newmod.extend(res.comps.iter().cloned());
         py.detach(|| merge_model(&mut self.ob));
+        self.revision += 1;
         let d = PyDict::new(py);
         d.set_item("niter", res.niter)?;
         d.set_item("cleaned_flux", res.cleaned_flux)?;
@@ -641,8 +671,7 @@ impl CoreObservation {
         c.freepar = freepar;
         self.ob.newmod.push(c);
         py.detach(|| merge_model(&mut self.ob));
-        // The residuals changed, so any map made before is stale.
-        self.mb = None;
+        self.changed();
         Ok(())
     }
 
@@ -674,6 +703,7 @@ impl CoreObservation {
     #[pyo3(signature = (do_old=true, do_new=true))]
     fn clear_models(&mut self, py: Python<'_>, do_old: bool, do_new: bool) {
         py.detach(|| clear_models(&mut self.ob, do_old, do_new));
+        self.revision += 1;
     }
 
     /// Fit the free parameters of the model to the visibilities (difmap
@@ -713,7 +743,7 @@ impl CoreObservation {
         // in the stream model, so the fit works on the residuals after
         // it, and everything with one is taken out of it to be fitted.
         py.detach(|| partition_variable_model(&mut self.ob));
-        self.mb = None; // the stream model moved between the two halves
+        self.changed(); // the stream model moved between the two halves
         if self.ob.newmod.is_empty() {
             return Err(PyRuntimeError::new_err(
                 "no model component has a free parameter to fit; \
@@ -762,6 +792,7 @@ impl CoreObservation {
             add_to_stream_model(&mut self.ob, &model, false);
             self.ob.model = model;
         });
+        self.revision += 1;
         Ok(())
     }
 
@@ -818,7 +849,7 @@ impl CoreObservation {
             doflag,
         };
         let res = py.detach(|| selfcal(&mut self.ob, &pars).map_err(run_err))?;
-        self.mb = None; // corrected data invalidate the current map
+        self.changed(); // corrected data invalidate the current map
         let d = PyDict::new(py);
         d.set_item("nbadsol", res.nbadsol)?;
         d.set_item("nbadtel", res.nbadtel)?;
@@ -832,13 +863,9 @@ impl CoreObservation {
     fn uncalib(&mut self, py: Python<'_>, do_amp: bool, do_phs: bool, do_flags: bool) {
         py.detach(|| {
             self.ob.gains.reset(do_amp, do_phs, do_flags);
-            let mut stream = self.ob.stream.take();
-            if let Some(s) = stream.as_mut() {
-                s.apply_calibration(&self.ob);
-            }
-            self.ob.stream = stream;
+            self.recalibrate();
         });
-        self.mb = None;
+        self.changed();
     }
 
     /// Multiply constant corrections into every integration of the gain
@@ -896,13 +923,9 @@ impl CoreObservation {
                     }
                 }
             }
-            let mut stream = self.ob.stream.take();
-            if let Some(s) = stream.as_mut() {
-                s.apply_calibration(&self.ob);
-            }
-            self.ob.stream = stream;
+            self.recalibrate();
         });
-        self.mb = None;
+        self.changed();
         Ok(())
     }
 
@@ -948,13 +971,9 @@ impl CoreObservation {
             g.amp = amp;
             g.phs = phs;
             g.bad = bad;
-            let mut stream = self.ob.stream.take();
-            if let Some(s) = stream.as_mut() {
-                s.apply_calibration(&self.ob);
-            }
-            self.ob.stream = stream;
+            self.recalibrate();
         });
-        self.mb = None;
+        self.changed();
         Ok(())
     }
 
@@ -963,7 +982,7 @@ impl CoreObservation {
     /// in `__dict__`) are not copied here; `Observation.copy()` does it.
     fn copy(&self, py: Python<'_>) -> CoreObservation {
         let (ob, mb) = py.detach(|| (self.ob.clone(), self.mb.clone()));
-        CoreObservation { ob, mb }
+        CoreObservation { ob, mb, revision: self.revision }
     }
 
     // ---------------- editing / flagging ----------------
@@ -999,7 +1018,7 @@ impl CoreObservation {
         };
         let n = py.detach(|| edit(&mut self.ob, &sel, flag));
         if n > 0 {
-            self.mb = None;
+            self.changed();
         }
         n
     }
@@ -1018,7 +1037,7 @@ impl CoreObservation {
             return Err(PyValueError::new_err("row index out of range"));
         }
         py.detach(|| edit_rows(&mut self.ob, &rows, if_index, sel_chan, flag));
-        self.mb = None;
+        self.changed();
         Ok(())
     }
 
@@ -1060,7 +1079,7 @@ impl CoreObservation {
             stream.rebuild_rows(&self.ob, &rows);
             self.ob.stream = Some(stream);
         }
-        self.mb = None;
+        self.changed();
         Ok(())
     }
 
@@ -1123,7 +1142,7 @@ impl CoreObservation {
                 self.ob.stream = Some(stream);
             }
         });
-        self.mb = None;
+        self.changed();
         Ok(())
     }
 
@@ -1142,82 +1161,37 @@ impl CoreObservation {
     /// `apply_shift` is true; difmap's `wobs` likewise excludes shifts
     /// by default and re-applies them on reading a saved session.
     ///
-    /// Note the shift is evaluated at each channel's own frequency,
-    /// whereas the stream applies it at the IF's effective frequency.
-    #[pyo3(signature = (apply_shift=false))]
+    /// `rows`, (first, last + 1), gives only those rows.
+    #[pyo3(signature = (apply_shift=false, rows=None))]
     fn calibrated_cube<'py>(
         &self,
         py: Python<'py>,
         apply_shift: bool,
+        rows: Option<(usize, usize)>,
     ) -> PyResult<(
         Bound<'py, PyArray3<Complex32>>,
         Bound<'py, PyArray3<f32>>,
     )> {
         let ob = &self.ob;
-        let (nrow, nctotal, npol) = (ob.nrow, ob.nctotal, ob.npol());
-        let n = nrow * nctotal * npol;
-        let mut vis: Vec<Complex32> = Vec::with_capacity(n);
-        let mut wt: Vec<f32> = Vec::with_capacity(n);
-        // Global channel -> (IF index, frequency).
-        let mut chan_if = vec![0usize; nctotal];
-        let mut chan_freq = vec![0.0f64; nctotal];
-        for (cif, band) in ob.ifs.iter().enumerate() {
-            for ch in 0..band.nchan {
-                chan_if[band.coff + ch] = cif;
-                chan_freq[band.coff + ch] = band.chan_freq(ch);
-            }
+        let (first, end) = rows.unwrap_or((0, ob.nrow));
+        if first > end || end > ob.nrow {
+            return Err(PyValueError::new_err("row index out of range"));
         }
-        let (east, north) = if apply_shift {
-            (ob.geom.east, ob.geom.north)
-        } else {
-            (0.0, 0.0)
-        };
-        let doshift = east != 0.0 || north != 0.0;
-        let bcor = ob.bcor.as_ref().filter(|b| !b.is_identity());
-        py.detach(|| {
-            let gains = &ob.gains;
-            for row in 0..nrow {
-                let it = ob.time_idx[row] as usize;
-                let (a1, a2) = (ob.ant1[row] as usize, ob.ant2[row] as usize);
-                let (us, vs) = (ob.uvw[row * 3], ob.uvw[row * 3 + 1]);
-                for gc in 0..nctotal {
-                    let cif = chan_if[gc];
-                    let ia = gains.idx(it, cif, a1);
-                    let ib = gains.idx(it, cif, a2);
-                    let mut ampcor = gains.amp[ia] * gains.amp[ib];
-                    let mut phscor = gains.phs[ia] - gains.phs[ib];
-                    if let Some(bc) = bcor {
-                        if let Some(k) = bc.index(ob.ant1[row], ob.ant2[row], cif) {
-                            ampcor *= bc.amp[k];
-                            phscor += bc.phs[k];
-                        }
-                    }
-                    if doshift {
-                        let f = chan_freq[gc];
-                        phscor +=
-                            (std::f64::consts::TAU * (us * f * east + vs * f * north)) as f32;
-                    }
-                    let bad = gains.bad[ia] || gains.bad[ib];
-                    let (s, c) = phscor.sin_cos();
-                    for p in 0..npol {
-                        let k = (row * nctotal + gc) * npol + p;
-                        let v = ob.vis[k];
-                        let mut w = v.wt;
-                        let (re, im) = if w != 0.0 && (ampcor != 1.0 || phscor != 0.0) {
-                            w /= ampcor * ampcor;
-                            (
-                                ampcor * (v.re * c - v.im * s),
-                                ampcor * (v.re * s + v.im * c),
-                            )
-                        } else {
-                            (v.re, v.im)
-                        };
-                        vis.push(Complex32::new(re, im));
-                        // Writers use the signed-weight convention.
-                        wt.push(if ob.flag[k] || bad { -w } else { w });
-                    }
-                }
-            }
+        let (nrow, nctotal, npol) = (end - first, ob.nctotal, ob.npol());
+        let ncell = nctotal * npol;
+        let (vis, wt) = py.detach(|| {
+            let mut vis = vec![Complex32::default(); nrow * ncell];
+            let mut wt = vec![0.0f32; nrow * ncell];
+            let calibrator = RowCalibrator::new(ob, apply_shift);
+            vis.par_chunks_mut(ncell).zip(wt.par_chunks_mut(ncell)).enumerate().for_each(
+                |(row, (vis, wt))| {
+                    calibrator.row(first + row, |k, v| {
+                        vis[k] = Complex32::new(v.re, v.im);
+                        wt[k] = v.wt;
+                    })
+                },
+            );
+            (vis, wt)
         });
         Ok((
             PyArray1::from_vec(py, vis).reshape([nrow, nctotal, npol])?,
@@ -1225,18 +1199,50 @@ impl CoreObservation {
         ))
     }
 
+    // ---------------- averaging ----------------
+
+    /// The calibrated data averaged into integrations of `aver_time`
+    /// seconds, as a new observation, and the row of it that each row
+    /// went into. The weights add or, with `scatter`, come from the
+    /// scatter of the averaged samples.
+    #[pyo3(signature = (aver_time, scatter=false))]
+    fn uvaver<'py>(
+        &self,
+        py: Python<'py>,
+        aver_time: f64,
+        scatter: bool,
+    ) -> PyResult<(CoreObservation, Bound<'py, PyArray1<u32>>)> {
+        let (ob, rows) = py.detach(|| uvaver(&self.ob, aver_time, scatter)).map_err(val_err)?;
+        Ok((CoreObservation::around(ob), PyArray1::from_vec(py, rows)))
+    }
+
+    /// The calibrated data with every `nchan` adjacent channels of each
+    /// IF averaged into one (0: all of them), using only the channels in
+    /// `chlist` (none: all), as a new observation, and the channel of it
+    /// that each channel went into (-1: left out).
+    #[pyo3(signature = (nchan=0, chlist=vec![]))]
+    fn chanaver<'py>(
+        &self,
+        py: Python<'py>,
+        nchan: usize,
+        chlist: Vec<(usize, usize)>,
+    ) -> PyResult<(CoreObservation, Bound<'py, PyArray1<i64>>)> {
+        let (ob, chans) = py.detach(|| chanaver(&self.ob, nchan, &chlist)).map_err(val_err)?;
+        Ok((CoreObservation::around(ob), PyArray1::from_vec(py, chans)))
+    }
+
     // ---------------- geometry / baseline corrections ----------------
 
     /// Shift the phase center by (east, north) radians (difmap shift).
     fn shift(&mut self, py: Python<'_>, east: f64, north: f64) {
         py.detach(|| shift(&mut self.ob, east, north));
-        self.mb = None;
+        self.changed();
     }
 
     /// Undo all accumulated shifts (difmap unshift).
     fn unshift(&mut self, py: Python<'_>) {
         py.detach(|| unshift(&mut self.ob));
-        self.mb = None;
+        self.changed();
     }
 
     /// The accumulated (east, north) shift in radians.
@@ -1251,7 +1257,7 @@ impl CoreObservation {
     fn resoff(&mut self, py: Python<'_>, baseline: Option<(u32, u32)>) -> usize {
         let n = py.detach(|| resoff(&mut self.ob, baseline));
         if n > 0 {
-            self.mb = None;
+            self.changed();
         }
         n
     }
@@ -1259,7 +1265,7 @@ impl CoreObservation {
     /// Undo all baseline corrections (difmap clroff).
     fn clroff(&mut self, py: Python<'_>) {
         py.detach(|| clroff(&mut self.ob));
-        self.mb = None;
+        self.changed();
     }
 
     /// Baseline corrections as (baselines, amp[nbase, nif], phs).
@@ -1399,11 +1405,108 @@ impl CoreObservation {
     }
 }
 
+fn slice<'a, T: numpy::Element, D: numpy::ndarray::Dimension>(
+    array: &'a numpy::PyReadonlyArray<'_, T, D>,
+) -> PyResult<&'a [T]> {
+    array.as_slice().map_err(|_| PyValueError::new_err("the arrays must be C-contiguous"))
+}
+
+/// Every index must be below `width` (negative: unused).
+fn check_index(index: &[i64], width: usize) -> PyResult<()> {
+    match index.iter().any(|&i| i >= width as i64) {
+        true => Err(PyValueError::new_err("index out of range")),
+        false => Ok(()),
+    }
+}
+
+/// Medians of picked values, NaN ignored: for every row of `values`
+/// `[rows, width]` and every row of `index` `[cells, picks]` (negative:
+/// unused), the median (NaN for none) and how many values there were,
+/// both `[rows, cells]`. `lower`: the lower one of the middle two.
+#[pyfunction]
+fn gather_median<'py>(
+    py: Python<'py>,
+    values: Bound<'py, PyAny>,
+    index: PyReadonlyArray2<i64>,
+    lower: bool,
+) -> PyResult<(Bound<'py, PyAny>, Bound<'py, PyArray2<i64>>)> {
+    fn run<'py, T: medians::Real + numpy::Element>(
+        py: Python<'py>,
+        values: &PyReadonlyArray2<T>,
+        index: &PyReadonlyArray2<i64>,
+        lower: bool,
+    ) -> PyResult<(Bound<'py, PyAny>, Bound<'py, PyArray2<i64>>)> {
+        let (width, picks) = (values.as_array().shape()[1], index.as_array().shape()[1]);
+        let shape = [values.as_array().shape()[0], index.as_array().shape()[0]];
+        let (values, index) = (slice(values)?, slice(index)?);
+        check_index(index, width)?;
+        let (mid, counts) = match width * picks {
+            0 => (vec![T::NAN; shape[0] * shape[1]], vec![0; shape[0] * shape[1]]),
+            _ => py.detach(|| medians::gather_median(values, width, index, picks, lower)),
+        };
+        let mid = PyArray1::from_vec(py, mid).reshape(shape)?.into_any();
+        Ok((mid, PyArray1::from_vec(py, counts).reshape(shape)?))
+    }
+    match values.extract::<PyReadonlyArray2<f32>>() {
+        Ok(values) => run(py, &values, &index, lower),
+        Err(_) => run(py, &values.extract::<PyReadonlyArray2<f64>>()?, &index, lower),
+    }
+}
+
+/// Every time bin's reference from the bins around it: the median, by
+/// component, of its estimators `a v[first] + b v[second]` (tables
+/// `[width, picks]`, negative: unused), and the sum of their inverse
+/// variances; `real`, `imag` (NaN: no data) and `count` (samples) are
+/// `[rows, width]`.
+#[pyfunction]
+#[allow(clippy::too_many_arguments, clippy::type_complexity)]
+fn reference<'py>(
+    py: Python<'py>,
+    real: PyReadonlyArray2<f32>,
+    imag: PyReadonlyArray2<f32>,
+    count: PyReadonlyArray2<f32>,
+    first: PyReadonlyArray2<i64>,
+    second: PyReadonlyArray2<i64>,
+    a: PyReadonlyArray2<f32>,
+    b: PyReadonlyArray2<f32>,
+) -> PyResult<(Bound<'py, PyArray2<f32>>, Bound<'py, PyArray2<f32>>, Bound<'py, PyArray2<f64>>)> {
+    let (rows, width) = real.as_array().dim();
+    let table = first.as_array().dim();
+    if imag.as_array().dim() != (rows, width)
+        || count.as_array().dim() != (rows, width)
+        || table.0 != width
+        || [second.as_array().dim(), a.as_array().dim(), b.as_array().dim()] != [table; 3]
+    {
+        return Err(PyValueError::new_err("array shapes differ"));
+    }
+    let est = Estimators {
+        picks: table.1,
+        first: slice(&first)?,
+        second: slice(&second)?,
+        a: slice(&a)?,
+        b: slice(&b)?,
+    };
+    check_index(est.first, width)?;
+    check_index(est.second, width)?;
+    let (real, imag, count) = (slice(&real)?, slice(&imag)?, slice(&count)?);
+    let (re, im, precision) = match width {
+        0 => Default::default(),
+        _ => py.detach(|| medians::reference(real, imag, count, width, &est)),
+    };
+    Ok((
+        PyArray1::from_vec(py, re).reshape([rows, width])?,
+        PyArray1::from_vec(py, im).reshape([rows, width])?,
+        PyArray1::from_vec(py, precision).reshape([rows, width])?,
+    ))
+}
+
 #[pymodule]
 fn _core(m: &Bound<'_, PyModule>) -> PyResult<()> {
     // Rust crate version, not the difmapy release version: the Python package
     // takes `__version__` from pyproject.toml via importlib.metadata.
     m.add("__core_version__", env!("CARGO_PKG_VERSION"))?;
     m.add_class::<CoreObservation>()?;
+    m.add_function(wrap_pyfunction!(gather_median, m)?)?;
+    m.add_function(wrap_pyfunction!(reference, m)?)?;
     Ok(())
 }

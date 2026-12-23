@@ -5,12 +5,18 @@ Loads a single-source UVFITS file (as written by AIPS FITTP, difmap, CASA export
 
 from __future__ import annotations
 
+import os
+from concurrent.futures import ThreadPoolExecutor
+
 import numpy as np
 from astropy.io import fits
 
 from difmapy._core import CoreObservation
 
 __all__ = ["load_uvfits", "save_uvfits"]
+
+#: Rows read or written at a time.
+_CHUNK = 4096
 
 
 def _group_parameter(hdu, names):
@@ -111,14 +117,11 @@ def load_uvfits(path, wtscale=1.0):
         if not an_tables:
             raise ValueError("UVFITS file lacks an AIPS AN antenna table")
         ant_names, ant_xyz, ant_sub, ant_nosta = [], [], [], []
-        # Map (subarray, antenna_number) -> global index.
-        index_of = {}
         for isub, an in enumerate(an_tables):
             nosta = np.asarray(an.data["NOSTA"], dtype=int)
             names = [str(n).strip() for n in an.data["ANNAME"]]
             xyz = np.asarray(an.data["STABXYZ"], dtype=np.float64)
             for k in range(len(nosta)):
-                index_of[(isub, int(nosta[k]))] = len(ant_names)
                 ant_names.append(names[k] or f"ANT{int(nosta[k])}")
                 ant_xyz.append(xyz[k])
                 ant_sub.append(isub)
@@ -142,66 +145,49 @@ def load_uvfits(path, wtscale=1.0):
         a1n = ibl // 256
         a2n = ibl % 256
 
-        # Drop autocorrelations (difmap uses cross-correlations only).
-        cross = a1n != a2n
-        if not cross.all():
-            uu, vv, ww = uu[cross], vv[cross], ww[cross]
-            jd, inttim = jd[cross], inttim[cross]
-            a1n, a2n, sub0 = a1n[cross], a2n[cross], sub0[cross]
-
+        # Drop autocorrelations (difmap uses cross-correlations only), and
+        # sort the rows by (time, subarray, baseline).
         mjd = jd - 2400000.5
-        ref_mjd = np.floor(mjd.min())
+        cross = np.flatnonzero(a1n != a2n)
+        ref_mjd = np.floor(mjd[cross].min())
         tsec = (mjd - ref_mjd) * 86400.0
-
-        # ---- visibilities ----
-        # Group data shape: (ngroups, ..., IF, FREQ, STOKES, COMPLEX);
-        # reshape to [ngroups, nif*nchan, npol, >=2].
-        gdata = ghdu.data.data
-        if not cross.all():
-            gdata = gdata[cross]
-        ngroups = gdata.shape[0]
-        ncplx = gdata.shape[-1]
-        gdata = gdata.reshape(ngroups, nif, nchan, npol, ncplx)
-        re = gdata[..., 0].astype(np.float32)
-        im = gdata[..., 1].astype(np.float32)
-        wt = (
-            gdata[..., 2].astype(np.float32)
-            if ncplx >= 3
-            else np.ones_like(re, dtype=np.float32)
-        )
-        if wtscale != 1.0:
-            wt = wt * np.float32(wtscale)
-
-        # ---- sort rows by (time, subarray, baseline) ----
-        order = np.lexsort((a2n, a1n, sub0, tsec))
-        tsec = tsec[order]
-        uu, vv, ww = uu[order], vv[order], ww[order]
-        a1n, a2n, sub0 = a1n[order], a2n[order], sub0[order]
-        inttim = inttim[order]
-        re, im, wt = re[order], im[order], wt[order]
+        rows = cross[np.lexsort((a2n[cross], a1n[cross], sub0[cross], tsec[cross]))]
+        tsec, inttim = tsec[rows], inttim[rows]
+        uvw = np.column_stack([uu[rows], vv[rows], ww[rows]])
 
         # Global antenna indices.
-        try:
-            ant1 = np.fromiter(
-                (index_of[(s, a)] for s, a in zip(sub0, a1n)),
-                dtype=np.uint32,
-                count=ngroups,
-            )
-            ant2 = np.fromiter(
-                (index_of[(s, a)] for s, a in zip(sub0, a2n)),
-                dtype=np.uint32,
-                count=ngroups,
-            )
-        except KeyError as exc:
-            raise ValueError(f"baseline references unknown antenna {exc}") from exc
+        index = np.full((max(ant_sub) + 1, max(256, max(ant_nosta) + 1)), -1, dtype=np.int64)
+        index[ant_sub, ant_nosta] = np.arange(len(ant_names))
+        sub = np.minimum(sub0[rows], len(index) - 1)
+        ant1, ant2 = index[sub, a1n[rows]], index[sub, a2n[rows]]
+        unknown = np.flatnonzero((np.minimum(ant1, ant2) < 0) | (sub != sub0[rows]))
+        if unknown.size:
+            k = rows[unknown[0]]
+            raise ValueError(f"baseline {a1n[k]}-{a2n[k]} of subarray {sub0[k] + 1} references an unknown antenna")
 
-        vis = (re + 1j * im).astype(np.complex64).reshape(ngroups, nif * nchan, npol)
-        wt = wt.reshape(ngroups, nif * nchan, npol)
-        # UVFITS encodes flags as negative weights; convert to an
-        # explicit FLAG column (MS convention) and keep weights >= 0.
-        flag = wt <= 0.0
-        wt = np.abs(wt)
-        uvw = np.column_stack([uu, vv, ww]).astype(np.float64)
+        # ---- visibilities ----
+        # Group data shape: (ngroups, ..., IF, FREQ, STOKES, COMPLEX), the
+        # last axis being real, imaginary and (usually) weight.
+        gdata = ghdu.data.data
+        gdata = gdata.reshape(gdata.shape[0], nif * nchan, npol, gdata.shape[-1])
+        shape = (len(rows), nif * nchan, npol)
+        vis = np.empty(shape, dtype=np.complex64)
+        wt = np.empty(shape, dtype=np.float32)
+        flag = np.empty(shape, dtype=bool)
+        parts = vis.view(np.float32).reshape(*shape, 2)
+
+        def read(start):
+            at = slice(start, start + _CHUNK)
+            block = gdata[rows[at]]
+            parts[at] = block[..., :2]
+            # UVFITS encodes flags as negative weights; convert to an
+            # explicit FLAG column (MS convention) and keep weights >= 0.
+            w = block[..., 2] * np.float32(wtscale) if block.shape[-1] >= 3 else np.float32(wtscale)
+            flag[at] = w <= 0.0
+            wt[at] = np.abs(w)
+
+        with ThreadPoolExecutor(min(8, os.cpu_count() or 1)) as pool:
+            list(pool.map(read, range(0, len(rows), _CHUNK)))
 
         # ---- source ----
         source = str(hdr.get("OBJECT", "unknown")).strip()
@@ -223,15 +209,15 @@ def load_uvfits(path, wtscale=1.0):
             [float(d) for d in if_df],
             if_nchan,
             pols,
-            np.ascontiguousarray(tsec),
-            np.ascontiguousarray(inttim),
-            np.ascontiguousarray(ant1),
-            np.ascontiguousarray(ant2),
-            np.ascontiguousarray(uvw),
-            np.ascontiguousarray(vis),
-            np.ascontiguousarray(wt),
+            tsec,
+            inttim,
+            ant1.astype(np.uint32),
+            ant2.astype(np.uint32),
+            uvw,
+            vis,
+            wt,
             float(ref_mjd),
-            flag=np.ascontiguousarray(flag),
+            flag=flag,
         )
     # What a calibration table needs to refer back to this file: the
     # AIPS station numbers (an SN table is keyed by them, not by name).
@@ -248,7 +234,8 @@ def save_uvfits(core, path, overwrite=True, freeze_shift=False):
 
     As in difmap, accumulated phase-center shifts are *not* written unless `freeze_shift` is true - `Observation.save()` instead records the shift so that `get()` re-applies it.
     """
-    vis, wt = core.calibrated_cube(apply_shift=freeze_shift)
+    if not overwrite and os.path.exists(path):
+        raise OSError(f"{path} exists already")
     time, ant1, ant2, us, vs, ws = core.rows()
     inttim = core.inttimes()
     ifs = core.ifs
@@ -273,51 +260,27 @@ def save_uvfits(core, path, overwrite=True, freeze_shift=False):
         cdelt_s = int(steps[0])
     else:
         cdelt_s = -1 if pols[0] < 0 else 1
-    if not np.array_equal(porder, np.arange(len(pols))):
-        vis = vis[:, :, porder]
-        wt = wt[:, :, porder]
-
-    # Data cube [ngroups, 1, 1, nif, nchan, npol, 3]; IFs with fewer
-    # channels than nchan are padded with zero-weight visibilities.
-    gdata = np.zeros((nrow, 1, 1, nif, nchan, npol, 3), dtype=np.float32)
-    for i, (_, _, nch) in enumerate(ifs):
-        coff = sum(n for (_, _, n) in ifs[:i])
-        block = vis[:, coff : coff + nch, :]
-        gdata[:, 0, 0, i, :nch, :, 0] = block.real
-        gdata[:, 0, 0, i, :nch, :, 1] = block.imag
-        gdata[:, 0, 0, i, :nch, :, 2] = wt[:, coff : coff + nch, :]
 
     # Antennas: renumber per subarray (1-based NOSTA).
     names = core.antenna_names
     subs = core.antenna_subarrays
     nsub = max(subs) + 1
-    # Global index -> (subarray, station number)
-    nosta_of = {}
-    per_sub = [[] for _ in range(nsub)]
-    for g, s in enumerate(subs):
-        per_sub[s].append(g)
-        nosta_of[g] = (s, len(per_sub[s]))
+    per_sub = [[g for g, sub in enumerate(subs) if sub == s] for s in range(nsub)]
+    station = np.zeros(len(subs))  # number of each antenna in its subarray
+    for members in per_sub:
+        station[members] = np.arange(1, len(members) + 1)
+    baseline = 256 * station[ant1] + station[ant2] + 0.01 * np.asarray(subs)[ant1]
 
-    bl = np.zeros(nrow)
-    for k in range(nrow):
-        s1, n1 = nosta_of[int(ant1[k])]
-        _, n2 = nosta_of[int(ant2[k])]
-        bl[k] = 256 * n1 + n2 + 0.01 * s1
-
-    jd0 = core.ref_mjd + 2400000.5
-    pdata = [
-        us,
-        vs,
-        ws,
-        bl,
-        np.full(nrow, jd0),
-        time / 86400.0,
-        np.asarray(inttim, dtype=np.float64),
-    ]
+    # Each group: its parameters, then its data [1, 1, nif, nchan, npol, 3].
+    parameters = np.column_stack([us, vs, ws, baseline, np.full(nrow, core.ref_mjd + 2400000.5),
+                                  time / 86400.0, inttim])
     parnames = ["UU", "VV", "WW", "BASELINE", "DATE", "DATE", "INTTIM"]
-    groups = fits.GroupData(gdata, parnames=parnames, pardata=pdata, bitpix=-32)
-    ghdu = fits.GroupsHDU(groups)
-    hdr = ghdu.header
+    shape = (1, 1, nif, nchan, npol, 3)
+    # The header of a file with one group; the groups are written below.
+    one = fits.GroupData(np.zeros((1, *shape), dtype=np.float32), parnames=parnames,
+                         pardata=[np.zeros(1)] * len(parnames), bitpix=-32)
+    hdr = fits.GroupsHDU(one).header
+    hdr["GCOUNT"] = nrow
     hdr["OBJECT"] = core.source_name
     hdr["EQUINOX"] = 2000.0
     hdr["BUNIT"] = "JY"
@@ -340,7 +303,7 @@ def save_uvfits(core, path, overwrite=True, freeze_shift=False):
         hdr[f"CRPIX{i}"] = 1.0
         hdr[f"CDELT{i}"] = cdelt
 
-    hdus = [ghdu]
+    hdus = []
     ant_xyz = np.asarray(core.antenna_xyz)
     for s in range(nsub):
         idx = per_sub[s]
@@ -386,4 +349,23 @@ def save_uvfits(core, path, overwrite=True, freeze_shift=False):
     fq.header["NO_IF"] = nif
     hdus.append(fq)
 
-    fits.HDUList(hdus).writeto(path, overwrite=overwrite)
+    # Bit by bit, so that no other copy of the data is held.
+    group = np.dtype([("par", ">f4", parameters.shape[1:]), ("data", ">f4", shape)])
+    with open(path, "wb") as f:
+        f.write(hdr.tostring().encode("ascii"))
+        for start in range(0, nrow, _CHUNK):
+            end = min(start + _CHUNK, nrow)
+            vis, wt = core.calibrated_cube(apply_shift=freeze_shift, rows=(start, end))
+            groups = np.zeros(end - start, dtype=group)
+            groups["par"] = parameters[start:end]
+            coff = 0
+            for i, (_, _, nch) in enumerate(ifs):  # an IF with fewer channels than nchan ends in zero weights
+                for k, p in enumerate(porder):
+                    out = groups["data"][:, 0, 0, i, :nch, k]
+                    v = vis[:, coff:coff + nch, p]
+                    out[..., 0], out[..., 1], out[..., 2] = v.real, v.imag, wt[:, coff:coff + nch, p]
+                coff += nch
+            groups.tofile(f)
+        f.write(bytes(-f.tell() % 2880))
+    with fits.open(path, mode="append") as hdul:
+        hdul.extend(hdus)

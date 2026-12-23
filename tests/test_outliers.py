@@ -254,16 +254,25 @@ def test_the_selection_threshold_falls_from_antenna_sigma_to_sigma_as_the_select
     assert math.erfc(middle / math.sqrt(2)) == pytest.approx(tail, rel=1e-6)
 
 
-def test_compiled_and_numpy_medians_agree(monkeypatch):
-    pytest.importorskip("numba")
-    data = _grid()
-    data["vis"][_baselines_of(data, 3), 0, 1:3, :, 52:58] *= 3.0
-    grids = {}
-    for value in ("1", "0"):
-        monkeypatch.setenv(outliers.NUMBA_ENV, value)
-        grid, result = _run(data)
-        grids[value] = result.cell_flags(grid)
-    np.testing.assert_array_equal(grids["1"], grids["0"])
+@pytest.mark.parametrize("dtype", [np.float32, np.float64])
+def test_medians_of_picked_values_are_numpys(dtype):
+    rng = np.random.default_rng(5)
+    values = rng.normal(size=(3, 4, 20)).astype(dtype)
+    values[rng.random(values.shape) < 0.3] = np.nan
+    index = rng.integers(-3, 20, size=(9, 7)).clip(-1)
+    index[4] = -1                                                          # nothing to take the median of
+    medians, counts = outliers._gather_median(values, index)
+    assert medians.dtype == dtype
+    for row in np.ndindex(3, 4):
+        for cell, picks in enumerate(index):
+            taken = values[row][picks[picks >= 0]]
+            taken = taken[np.isfinite(taken)]
+            assert counts[row][cell] == taken.size
+            np.testing.assert_equal(medians[row][cell], np.median(taken) if taken.size else np.nan)
+    ordered = np.sort(values, axis=-1)
+    lower, counts = outliers._median(values, lower=True)
+    np.testing.assert_array_equal(counts, np.isfinite(values).sum(axis=-1))
+    np.testing.assert_array_equal(lower, np.take_along_axis(ordered, (counts[..., None] - 1) // 2, axis=-1)[..., 0])
 
 
 # ---------------------------------------------------------------------------

@@ -105,11 +105,12 @@ from __future__ import annotations
 
 import logging
 import math
-import os
 from dataclasses import dataclass, field, fields
 from typing import Optional
 
 import numpy as np
+
+from difmapy import _core
 
 __all__ = ["OutlierSettings", "VisGrid", "OutlierResult", "find_outliers", "sigma_radius", "selection_sigma",
            "flag_runs"]
@@ -120,8 +121,6 @@ logger = logging.getLogger(__name__)
 RAYLEIGH_MEDIAN = math.sqrt(2.0 * math.log(2.0))
 #: Median absolute value of a unit Gaussian (the MAD of a 1-D residual over this is its sigma).
 GAUSSIAN_MAD = 0.6744897501960817
-#: Environment variable that turns the compiled (numba) medians off when set to 0.
-NUMBA_ENV = "DIFMAPY_NUMBA"
 
 
 @dataclass
@@ -395,146 +394,25 @@ def selection_sigma(settings: "OutlierSettings", cells: int, selected: int) -> f
     return 0.5 * (a + b)
 
 
-def _numpy_median(values: np.ndarray, lower: bool) -> tuple[np.ndarray, np.ndarray]:
-    """:func:`_median` with numpy: sort every row (NaN sort last) and read the middle off it."""
-    if values.shape[-1] == 0:
-        return np.full(values.shape[:-1], np.nan, dtype=values.dtype), np.zeros(values.shape[:-1], dtype=np.int64)
-    ordered = np.sort(values, axis=-1)
-    count = np.count_nonzero(~np.isnan(values), axis=-1)
-    low = np.take_along_axis(ordered, (np.maximum(count - 1, 0) // 2)[..., None], axis=-1)[..., 0]
-    if lower:
-        result = low
-    else:
-        high = np.take_along_axis(ordered, np.minimum(count // 2, values.shape[-1] - 1)[..., None], axis=-1)[..., 0]
-        result = 0.5 * (low + np.where(count % 2 == 1, low, high))
-    return np.where(count > 0, result, np.nan), count
-
-
-_KERNELS: dict = {}
-
-
-def _kernel():
-    """The compiled gather-median kernel, or None (numba missing, or ``$DIFMAPY_NUMBA=0``). Built once."""
-    if os.environ.get(NUMBA_ENV, "1").strip() == "0":
-        return None
-    if "gather" not in _KERNELS:
-        try:
-            import numba
-        except Exception:  # noqa: BLE001 - numba is optional: the numpy path gives the same numbers
-            _KERNELS["gather"] = None
-            return None
-
-        @numba.njit(cache=True)
-        def order(buffer, n):  # pragma: no cover - compiled
-            if n > 32:
-                buffer[:n].sort()
-                return
-            for i in range(1, n):                     # insertion sort: rows are a handful of values
-                x = buffer[i]
-                j = i - 1
-                while j >= 0 and buffer[j] > x:
-                    buffer[j + 1] = buffer[j]
-                    j -= 1
-                buffer[j + 1] = x
-
-        @numba.njit(cache=True)
-        def middle(buffer, n, lower=False):  # pragma: no cover - compiled
-            order(buffer, n)
-            if lower or n % 2 == 1:
-                return buffer[(n - 1) // 2]
-            return 0.5 * (buffer[n // 2 - 1] + buffer[n // 2])
-
-        @numba.njit(parallel=True, cache=True)
-        def gather_median(values, index, lower, out, counts):  # pragma: no cover - compiled
-            for row in numba.prange(values.shape[0]):
-                buffer = np.empty(index.shape[1], values.dtype)
-                for cell in range(index.shape[0]):
-                    n = 0
-                    for slot in range(index.shape[1]):
-                        column = index[cell, slot]
-                        if column >= 0:
-                            x = values[row, column]
-                            if x == x:
-                                buffer[n] = x
-                                n += 1
-                    counts[row, cell] = n
-                    out[row, cell] = middle(buffer, n, lower) if n else np.nan
-
-        @numba.njit(parallel=True, cache=True)
-        def estimate(real, imag, count, first, second, a, b, out_re, out_im, precision):  # pragma: no cover
-            for row in numba.prange(real.shape[0]):
-                buffer_re = np.empty(first.shape[1], real.dtype)
-                buffer_im = np.empty(first.shape[1], real.dtype)
-                for t in range(real.shape[1]):
-                    n = 0
-                    total = 0.0
-                    for m in range(first.shape[1]):
-                        i = first[t, m]
-                        if i < 0:
-                            continue
-                        xi, yi, ci = real[row, i], imag[row, i], count[row, i]
-                        if not (xi == xi) or ci <= 0:
-                            continue
-                        j = second[t, m]
-                        if j >= 0:
-                            xj, yj, cj = real[row, j], imag[row, j], count[row, j]
-                            if not (xj == xj) or cj <= 0:
-                                continue
-                            buffer_re[n] = a[t, m] * xi + b[t, m] * xj
-                            buffer_im[n] = a[t, m] * yi + b[t, m] * yj
-                            total += 1.0 / (a[t, m] * a[t, m] / ci + b[t, m] * b[t, m] / cj)
-                        else:
-                            buffer_re[n] = a[t, m] * xi
-                            buffer_im[n] = a[t, m] * yi
-                            total += ci / (a[t, m] * a[t, m])
-                        n += 1
-                    precision[row, t] = total
-                    if n == 0:
-                        out_re[row, t] = np.nan
-                        out_im[row, t] = np.nan
-                        continue
-                    out_re[row, t] = middle(buffer_re, n)
-                    out_im[row, t] = middle(buffer_im, n)
-
-        _KERNELS["gather"] = gather_median
-        _KERNELS["estimate"] = estimate
-    return _KERNELS["gather"]
-
-
 def _gather_median(values: np.ndarray, index: np.ndarray, *, lower: bool = False) -> tuple[np.ndarray, np.ndarray]:
     """Median of ``values[..., index[m]]`` for every row ``m`` of a -1 padded ``index``, NaN ignored.
 
     ``values`` is ``(..., N)`` and ``index`` ``(M, W)``; returns ``(..., M)`` medians (NaN where nothing is finite)
-    and counts. ``lower``: the lower median. Compiled, no ``(..., M, W)`` intermediate is ever built.
+    and counts. ``lower``: the lower median. No ``(..., M, W)`` intermediate is ever built.
     """
-    kernel = _kernel()
-    if kernel is None or index.size == 0 or values.size == 0:
-        return _numpy_median(_gather(values, index), lower)
-    flat = np.ascontiguousarray(values.reshape(-1, values.shape[-1]))
-    out = np.empty((flat.shape[0], index.shape[0]), dtype=flat.dtype)
-    counts = np.empty(out.shape, dtype=np.int64)
-    kernel(flat, np.ascontiguousarray(index, dtype=np.int64), bool(lower), out, counts)
     shape = values.shape[:-1] + (index.shape[0],)
-    return out.reshape(shape), counts.reshape(shape)
+    flat = np.ascontiguousarray(values).reshape(math.prod(values.shape[:-1]), values.shape[-1])
+    medians, counts = _core.gather_median(flat, np.ascontiguousarray(index, dtype=np.int64), lower)
+    return medians.reshape(shape), counts.reshape(shape)
 
 
 def _median(values: np.ndarray, *, lower: bool = False) -> tuple[np.ndarray, np.ndarray]:
     """Median over the last axis ignoring NaN (NaN where nothing is finite), and the count of finite values.
 
-    ``lower``: the lower median (element ``(n - 1) // 2`` of the sorted values). Rows are short (a scan's bins,
-    an antenna's baselines): sorting them, compiled when numba is there, is far faster than ``numpy.nanmedian``.
+    ``lower``: the lower median (element ``(n - 1) // 2`` of the sorted values).
     """
-    kernel = _kernel()
-    width = values.shape[-1]
-    if kernel is None or width == 0 or values.size == 0:
-        return _numpy_median(values, lower)
-    # Every row is one cell of the kernel, gathering its own span of the flattened array.
-    line = np.ascontiguousarray(values).reshape(1, -1)
-    index = np.arange(line.size, dtype=np.int64).reshape(-1, width)
-    out = np.empty((1, index.shape[0]), dtype=line.dtype)
-    counts = np.empty(out.shape, dtype=np.int64)
-    kernel(line, index, bool(lower), out, counts)
-    return out.reshape(values.shape[:-1]), counts.reshape(values.shape[:-1])
+    medians, counts = _gather_median(values, np.arange(values.shape[-1])[None, :], lower=lower)
+    return medians[..., 0], counts[..., 0]
 
 
 def _reference(real: np.ndarray, imag: np.ndarray, count: np.ndarray,
@@ -544,27 +422,7 @@ def _reference(real: np.ndarray, imag: np.ndarray, count: np.ndarray,
     ``real``/``imag`` ``(S, ntime)`` (NaN: no data), ``count`` the samples per bin. Returns the component-wise
     median of the estimators and the sum of their inverse variances in units of one sample's (0: none).
     """
-    first, second, a, b = estimators
-    if _kernel() is not None and first.size:
-        out_re, out_im = np.empty_like(real), np.empty_like(imag)
-        precision = np.empty(real.shape, dtype=np.float64)
-        _KERNELS["estimate"](np.ascontiguousarray(real), np.ascontiguousarray(imag),
-                             np.ascontiguousarray(count, dtype=np.float32), first, second, a, b, out_re, out_im,
-                             precision)
-        return out_re, out_im, precision
-    x_i, y_i = _gather(real, first), _gather(imag, first)
-    c_i = _gather(count.astype(np.float32), first)
-    has_j = second >= 0
-    x_j, y_j = np.nan_to_num(_gather(real, second)), np.nan_to_num(_gather(imag, second))
-    c_j = _gather(count.astype(np.float32), second)
-    valid = np.isfinite(x_i) & (np.nan_to_num(c_i) > 0) & (~has_j | (np.isfinite(_gather(real, second))
-                                                                     & (np.nan_to_num(c_j) > 0)))
-    with np.errstate(invalid="ignore", divide="ignore"):
-        variance = a * a / c_i + np.where(has_j, b * b / c_j, 0.0)
-        precision = np.where(valid, 1.0 / variance, 0.0).sum(axis=-1)
-    estimate_re = np.where(valid, a * np.nan_to_num(x_i) + b * x_j, np.nan)
-    estimate_im = np.where(valid, a * np.nan_to_num(y_i) + b * y_j, np.nan)
-    return _numpy_median(estimate_re, False)[0], _numpy_median(estimate_im, False)[0], precision
+    return _core.reference(*(np.ascontiguousarray(x, dtype=np.float32) for x in (real, imag, count)), *estimators)
 
 
 def _gather(values: np.ndarray, index: np.ndarray) -> np.ndarray:
