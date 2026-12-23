@@ -772,7 +772,6 @@ def test_mapplot_colorbar_handles_track_the_data_range(obs):
 def test_mapplot_log_colour_scale(obs):
     """l redistributes the colours logarithmically; the levels, and so
     the colour-bar axis, stay in Jy/beam."""
-    from difmapy.plots.mapplot import log_stretch
 
     obs.invert()
     p = MapPlot(obs, verbose=False)

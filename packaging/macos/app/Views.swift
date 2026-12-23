@@ -1,5 +1,5 @@
-// The window: four panes - three of plots (the pyqtgraph plots, hosted) and the output - with the controls in an
-// inspector at the side, and a toolbar.
+// The window: four panes - three of plots (the pyqtgraph plots, hosted) and one with the output and the Python session
+// (a Qt widget too) - with the controls in an inspector at the side, and a toolbar. Any pane can have the whole window.
 
 import AppKit
 import SwiftUI
@@ -7,17 +7,36 @@ import SwiftUI
 struct ContentView: View {
     @Environment(Session.self) private var session
     @State private var showInspector = true
+    /// Whether the inspector was there before a pane took the whole window.
+    @State private var inspectorBefore = true
 
     var body: some View {
         @Bindable var session = session
-        VSplitView {
-            HSplitView {
-                PlotPane(pane: "time").frame(minWidth: 320, minHeight: 240)
-                PlotPane(pane: "uv").frame(minWidth: 320, minHeight: 240)
+        ZStack {
+            // Left in place under an expanded pane, so that all four come back at the sizes they had.
+            VSplitView {
+                HSplitView {
+                    PlotPane(pane: "time").frame(minWidth: 320, minHeight: 240)
+                    PlotPane(pane: "uv").frame(minWidth: 320, minHeight: 240)
+                }
+                HSplitView {
+                    PlotPane(pane: "map").frame(minWidth: 320, minHeight: 300)
+                    OutputPane().frame(minWidth: 260, minHeight: 300)
+                }
             }
-            HSplitView {
-                PlotPane(pane: "map").frame(minWidth: 320, minHeight: 300)
-                OutputPane().frame(minWidth: 260, minHeight: 300)
+            .opacity(session.expandedPane == nil ? 1 : 0)
+            .allowsHitTesting(session.expandedPane == nil)
+            if let pane = session.expandedPane {
+                Group {
+                    if pane == "console" {
+                        OutputPane(expanded: true)
+                    } else {
+                        PlotPane(pane: pane, expanded: true)
+                    }
+                }
+                .id(pane)
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
+                .background(Color(nsColor: .windowBackgroundColor))
             }
         }
         .navigationTitle("difmapy")
@@ -36,6 +55,15 @@ struct ContentView: View {
         }
         .inspector(isPresented: $showInspector) {
             InspectorView().inspectorColumnWidth(min: 300, ideal: 350, max: 500)
+        }
+        .onChange(of: session.expandedPane) { old, new in
+            // The whole window: the inspector goes too (its button still brings it), and comes back with the panes.
+            if old == nil {
+                inspectorBefore = showInspector
+                showInspector = false
+            } else if new == nil {
+                showInspector = inspectorBefore
+            }
         }
         .dropDestination(for: URL.self) { urls, _ in
             guard let url = urls.first, session.started, !session.busy else { return false }
@@ -100,10 +128,29 @@ struct PaneHeader<Center: View, Trailing: View>: View {
     }
 }
 
+/// The button at the end of a pane's bar: the pane takes the whole window, or gives it back.
+struct ExpandButton: View {
+    let pane: String
+    @Environment(Session.self) private var session
+
+    var body: some View {
+        let expanded = session.expandedPane == pane
+        Button { session.toggleExpanded(pane) } label: {
+            Label(expanded ? "Show All Panes" : "Expand",
+                  systemImage: expanded ? "arrow.down.right.and.arrow.up.left" : "arrow.up.left.and.arrow.down.right")
+        }
+        .labelStyle(.iconOnly)
+        .buttonStyle(.borderless)
+        .help(expanded ? "Show all four panes again" : "Give this pane the whole window")
+    }
+}
+
 /// One plot pane: a segmented control to pick the plot, and the plot itself - a pyqtgraph plot window, hosted. Before
 /// any data are loaded it says so (the map pane offers to open a file).
 struct PlotPane: View {
     let pane: String
+    /// This is the pane over all the others, not the one in its place among them.
+    var expanded = false
     @Environment(Session.self) private var session
 
     var body: some View {
@@ -125,10 +172,10 @@ struct PlotPane: View {
                     Text(name).font(.headline).foregroundStyle(session.loaded ? .primary : .secondary)
                 }
             } trailing: {
-                EmptyView()
+                ExpandButton(pane: pane)
             }
             if session.loaded {
-                QtHost(pane: pane)
+                QtHost(pane: pane, active: expanded || session.expandedPane == nil)
             } else if pane == "map" {
                 ContentUnavailableView {
                     Label(session.busy ? session.busyLabel : "No Data", systemImage: "antenna.radiowaves.left.and.right")
@@ -153,16 +200,21 @@ struct PlotPane: View {
     }
 }
 
-/// An NSView the plots of one pane live in: the pane's Qt panel stays a top-level Qt window, and its own NSView
-/// (difmapy.macapp.Session.attach hands it over) is put in here and kept at this view's size - Qt's "embedded" mode.
+/// An NSView the plots of one pane (or the Python session) live in: the pane's Qt panel stays a top-level Qt window,
+/// and its own NSView (difmapy.macapp.Session.attach hands it over) is put in here and kept at this view's size - Qt's
+/// "embedded" mode.
 /// The panel is a Qt.SubWindow, so Qt never makes an NSWindow for it (from Qt 6.12, showing any other top level puts
 /// its view back into one). Not a child of a foreign QWindow made from this view: Qt sends the keys typed into a
 /// widget window to the top of its QWindow parents, which would be that foreign window, and the keys would go nowhere.
+///
+/// There is one Qt view for a pane, and a second container for it while the pane has the whole window: the view is in
+/// the one that is `active`. The others give theirs up, and their plots are not drawn meanwhile.
 struct QtHost: NSViewRepresentable {
     let pane: String
+    let active: Bool
 
-    func makeNSView(context: Context) -> QtContainerView { QtContainerView(pane: pane) }
-    func updateNSView(_ view: QtContainerView, context: Context) {}
+    func makeNSView(context: Context) -> QtContainerView { QtContainerView(pane: pane, active: active) }
+    func updateNSView(_ view: QtContainerView, context: Context) { view.active = active }
     static func dismantleNSView(_ view: QtContainerView, coordinator: ()) { view.detach() }
 }
 
@@ -171,10 +223,14 @@ final class QtContainerView: NSView {
     static let live = NSHashTable<QtContainerView>.weakObjects()
 
     let pane: String
+    var active: Bool {
+        didSet { if active != oldValue { update() } }
+    }
     private var qtView: NSView?
 
-    init(pane: String) {
+    init(pane: String, active: Bool) {
         self.pane = pane
+        self.active = active
         super.init(frame: .zero)
         Self.live.add(self)
     }
@@ -186,7 +242,11 @@ final class QtContainerView: NSView {
 
     override func viewDidMoveToWindow() {
         super.viewDidMoveToWindow()
-        if window != nil { attach() } else { detach() }
+        update()
+    }
+
+    private func update() {
+        if window != nil && active { attach() } else { detach() }
     }
 
     /// Put the pane's Qt view in here, then let Qt show it.
@@ -202,10 +262,11 @@ final class QtContainerView: NSView {
         fitSubviews()
     }
 
-    /// Before the view goes: hide the plots and take their view out of it.
+    /// Before the view goes: hide the plots and take their view out of it - unless another container has it by now.
     func detach() {
         guard let view = qtView else { return }
         qtView = nil
+        guard view.superview === self else { return }
         Session.shared.call("detach", ["pane": pane])
         view.removeFromSuperview()
     }
@@ -334,17 +395,17 @@ struct ControlsForm: View {
             }
 
             Section {
-                TextField("UV min", text: uvField("uvmin"), prompt: Text("0"))
+                TextField("UV min", text: field("uvmin"), prompt: Text("0"))
                     .onSubmit { if idle && s.loaded { s.applyUVRange() } }
-                TextField("UV max", text: uvField("uvmax"), prompt: Text("no limit"))
+                TextField("UV max", text: field("uvmax"), prompt: Text("no limit"))
                     .onSubmit { if idle && s.loaded { s.applyUVRange() } }
                 ActionRow(title: "Apply UV Range", running: s.busyCommand == "uvrange", enabled: idle && s.loaded) {
                     s.applyUVRange()
                 }
-                TextField("Taper value", text: uvField("value"), prompt: Text("none"))
+                TextField("Taper value", text: field("value"), prompt: Text("none"))
                     .help("The taper at the radius, between 0 and 1; empty for no taper")
                     .onSubmit { if idle && s.loaded { s.applyTaper() } }
-                TextField("Taper radius", text: uvField("radius"), prompt: Text(""))
+                TextField("Taper radius", text: field("radius"), prompt: Text(""))
                     .help("The UV radius where the taper falls to the value")
                     .onSubmit { if idle && s.loaded { s.applyTaper() } }
                 ActionRow(title: "Apply Taper", running: s.busyCommand == "uvtaper", enabled: idle && s.loaded) {
@@ -355,16 +416,32 @@ struct ControlsForm: View {
             } footer: {
                 Text("Mλ, or with a unit: 500k, 2e7 lambda.").foregroundStyle(.secondary)
             }
+
+            Section {
+                TextField("Pixels", text: field("npix"), prompt: Text("automatic"))
+                    .help("Pixels a side, a multiple of 4 (powers of 2 are fastest); or width x height: 2048x1024")
+                    .onSubmit { if idle && s.loaded { s.applyMapSize() } }
+                TextField("Cell size (mas)", text: field("cell"), prompt: Text("automatic"))
+                    .help("The size of a pixel: a few of them should fit across the beam")
+                    .onSubmit { if idle && s.loaded { s.applyMapSize() } }
+                ActionRow(title: "Apply Map Size", running: s.busyCommand == "mapsize", enabled: idle && s.loaded) {
+                    s.applyMapSize()
+                }
+            } header: {
+                SectionTitle("Map size")
+            } footer: {
+                Text("An empty field is chosen from the data.").foregroundStyle(.secondary)
+            }
         }
         .formStyle(.grouped)
     }
 
-    /// A UV range or taper field: once typed into, the state no longer overwrites it until it is applied.
-    private func uvField(_ key: String) -> Binding<String> {
-        Binding(get: { session.uvFields[key] ?? "" },
+    /// A field of the imaging setup: once typed into, the state no longer overwrites it until it is applied.
+    private func field(_ key: String) -> Binding<String> {
+        Binding(get: { session.imaging[key] ?? "" },
                 set: {
-                    session.uvFields[key] = $0
-                    session.uvEdited.insert(key)
+                    session.imaging[key] = $0
+                    session.imagingEdited.insert(key)
                 })
     }
 }
@@ -406,21 +483,41 @@ struct SectionTitle: View {
 
 // MARK: the output
 
-/// The bottom-right pane: everything the session prints - reports, refusals, errors.
+/// The bottom-right pane: everything the session prints - reports, refusals, errors - or the Python session, on the
+/// observation shown (difmapy.plots.console, hosted like the plots).
 struct OutputPane: View {
+    var expanded = false
     @Environment(Session.self) private var session
 
     var body: some View {
+        @Bindable var s = session
         VStack(spacing: 0) {
             PaneHeader {
-                Text("Output").font(.headline)
+                Picker("Show", selection: $s.consoleTab) {
+                    ForEach(ConsoleTab.allCases, id: \.self) { tab in
+                        Text(tab.rawValue).tag(tab)
+                    }
+                }
+                .pickerStyle(.segmented)
+                .labelsHidden()
+                .fixedSize()
+                .disabled(!session.started)
             } trailing: {
-                Button { session.clearOutput() } label: { Label("Clear", systemImage: "trash") }
-                    .labelStyle(.iconOnly)
-                    .buttonStyle(.borderless)
-                    .help("Clear the output")
+                HStack(spacing: 10) {
+                    if session.consoleTab == .output {
+                        Button { session.clearOutput() } label: { Label("Clear", systemImage: "trash") }
+                            .labelStyle(.iconOnly)
+                            .buttonStyle(.borderless)
+                            .help("Clear the output")
+                    }
+                    ExpandButton(pane: "console")
+                }
             }
-            ConsoleView(chunks: session.outputChunks, generation: session.outputGeneration)
+            if session.consoleTab == .python {
+                QtHost(pane: "python", active: expanded || session.expandedPane == nil)
+            } else {
+                ConsoleView(chunks: session.outputChunks, generation: session.outputGeneration)
+            }
         }
     }
 }

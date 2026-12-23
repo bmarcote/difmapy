@@ -93,6 +93,14 @@ struct DifmapyCommands: Commands {
             Button("Reload All Plots") { session.reloadAll() }
                 .keyboardShortcut("r")
                 .disabled(!session.loaded || session.busy)
+            Menu("Expand Pane") {
+                ForEach(Array(paneNames.enumerated()), id: \.offset) { index, pane in
+                    Button(session.expandedPane == pane.key ? "Show All Panes" : pane.label) {
+                        session.toggleExpanded(pane.key)
+                    }
+                    .keyboardShortcut(KeyEquivalent(Character("\(index + 1)")), modifiers: [.command, .option])
+                }
+            }
             Divider()
         }
         CommandMenu("Calibrate") {

@@ -15,6 +15,17 @@ let bayesModelNames: [(key: String, label: String)] = [
     ("clean", "CLEAN"), ("gauss1", "1 Gaussian"), ("gauss2", "2 Gaussians"), ("gauss3", "3 Gaussians"),
 ]
 
+/// The panes of the window, as the View menu lists them: difmapy.macapp's name for the pane, and what it is.
+let paneNames: [(key: String, label: String)] = [
+    ("time", "Time and Frequency Plots"), ("uv", "UV Distance Plots"), ("map", "Map"), ("console", "Output and Python"),
+]
+
+/// What the bottom-right pane shows: what the session prints, or the Python session.
+enum ConsoleTab: String, CaseIterable {
+    case output = "Output"
+    case python = "Python"
+}
+
 @MainActor @Observable
 final class Session {
     static let shared = Session()
@@ -53,8 +64,10 @@ final class Session {
     var commandAvailable = false
     var commandLink = "/usr/local/bin/difmapy"
 
-    // ---- the panes: which plot each shows
+    // ---- the panes: which plot each shows, and the pane that has the whole window, if one does
     var selection: [String: Int] = [:]
+    var consoleTab = ConsoleTab.output
+    var expandedPane: String?
 
     // ---- the controls
     var filePath = ""
@@ -69,9 +82,10 @@ final class Session {
     var floatScale = false
     var bayes = false
     var bayesModels: [String: Bool] = ["clean": false, "gauss1": true, "gauss2": true, "gauss3": true]
-    /// The UV range and taper fields (uvmin, uvmax, value, radius); those typed into keep their text until applied.
-    var uvFields: [String: String] = ["uvmin": "", "uvmax": "", "value": "", "radius": ""]
-    @ObservationIgnored var uvEdited: Set<String> = []
+    /// The fields of the imaging setup, by difmapy.commands' names for them: the UV range (uvmin, uvmax), the taper
+    /// (value, radius) and the map (npix, cell). Those typed into keep their text until applied.
+    var imaging: [String: String] = [:]
+    @ObservationIgnored var imagingEdited: Set<String> = []
 
     @ObservationIgnored private var pendingOpen: String?
     @ObservationIgnored var openWindow: OpenWindowAction?
@@ -230,8 +244,8 @@ final class Session {
         hasModel = ncomp > 0
         let flux = s["model_flux"] as? Double ?? 0
         modelSummary = ncomp == 0 ? "none" : "\(ncomp) component\(ncomp == 1 ? "" : "s"), \(Self.formatFlux(flux))"
-        if let uv = s["uv"] as? [String: String] {
-            for (key, text) in uv where !uvEdited.contains(key) { uvFields[key] = text }
+        if let fields = s["fields"] as? [String: String] {
+            for (key, text) in fields where !imagingEdited.contains(key) { imaging[key] = text }
         }
         saveNames = s["save_names"] as? [String: String] ?? [:]
     }
@@ -277,6 +291,11 @@ final class Session {
     func select(pane: String, index: Int) {
         selection[pane] = index
         call("select", ["pane": pane, "index": index])
+    }
+
+    /// Give `pane` the whole window or, if it has it, show all four again.
+    func toggleExpanded(_ pane: String) {
+        expandedPane = expandedPane == pane ? nil : pane
     }
 
     func reloadAll() {
@@ -361,18 +380,25 @@ final class Session {
             label: bayes ? "Bayesian gscale" : "Gscale")
     }
 
-    func applyUVRange() {
-        run("uvrange", ["uvmin": uvFields["uvmin"] ?? "", "uvmax": uvFields["uvmax"] ?? ""], label: "UV range") {
-            self.uvEdited.subtract(["uvmin", "uvmax"])
+    /// Run an imaging command with its fields, which then show what is in effect.
+    private func apply(_ command: String, fields: [String], label: String) {
+        let typed = Dictionary(uniqueKeysWithValues: fields.map { ($0, imaging[$0] ?? "") })
+        run(command, typed, label: label) {
+            self.imagingEdited.subtract(fields)
             self.refreshState()
         }
     }
 
+    func applyUVRange() {
+        apply("uvrange", fields: ["uvmin", "uvmax"], label: "UV range")
+    }
+
     func applyTaper() {
-        run("uvtaper", ["value": uvFields["value"] ?? "", "radius": uvFields["radius"] ?? ""], label: "Taper") {
-            self.uvEdited.subtract(["value", "radius"])
-            self.refreshState()
-        }
+        apply("uvtaper", fields: ["value", "radius"], label: "Taper")
+    }
+
+    func applyMapSize() {
+        apply("mapsize", fields: ["npix", "cell"], label: "Map size")
     }
 
     // MARK: the Terminal command

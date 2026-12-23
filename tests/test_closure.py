@@ -5,7 +5,7 @@ import pytest
 
 import difmapy
 from difmapy import closure
-from difmapy.closure import MAS, ClosureData
+from difmapy.closure import ClosureData
 
 
 def simulated(theta, amp=0.0, phase=0.0, noise=0.005, nant=8, ntime=40, nif=2, seed=3):

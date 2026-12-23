@@ -51,7 +51,6 @@ fn synthetic_obs_with_gains(
             coff: i * nchan,
         })
         .collect();
-    let nctotal = nif * nchan;
 
     let mut time = Vec::new();
     let mut inttime = Vec::new();

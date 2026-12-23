@@ -1,6 +1,7 @@
 """difmapy.app's Python side (difmapy.macapp): the commands the SwiftUI app sends, the split between the worker thread and the main thread, and the plot panes it hosts."""
 
 import ctypes
+import functools
 import json
 import os
 import sys
@@ -15,7 +16,7 @@ os.environ["QT_QPA_PLATFORMTHEME"] = ""
 pytest.importorskip("pyqtgraph")
 
 import difmapy
-from difmapy import macapp
+from difmapy import commands, macapp
 from difmapy.plots import base
 from difmapy.plots.mapplot import MapPlot
 from difmapy.plots.points import RadPlot, VPlot
@@ -31,12 +32,15 @@ base.ensure_app()
 def session(monkeypatch):
     """A fresh session behind `macapp.dispatch`, as the app has one."""
     s = macapp.Session()
-    monkeypatch.setattr(macapp, "_COMMANDS", {name: getattr(s, name) for name in macapp._COMMANDS})
+    monkeypatch.setattr(macapp, "_COMMANDS", {
+        name: functools.partial(s.run, name) if name in macapp.OBS_COMMANDS else getattr(s, name)
+        for name in macapp._COMMANDS})
     # Session.start puts the plots in window mode, as the app needs; the rest of the suite expects its own.
     monkeypatch.setattr(base, "_MODE", base._MODE)
     yield s
-    for panel in s.panels.values():
-        panel.close()
+    for panel in (*s.panels.values(), s.console):
+        if panel is not None:
+            panel.close()
 
 
 def call(name, **args):
@@ -87,7 +91,8 @@ def test_load_on_the_worker_then_finish(session, uvfits_file):
     assert s["filename"] == os.path.basename(uvfits_file)
     assert s["directory"] == os.path.dirname(uvfits_file)
     assert s["nif"] == session.obs.nif and s["nantennas"] == len(session.obs.antennas)
-    assert s["ncomp"] == 0 and s["uv"] == {"uvmin": "", "uvmax": "", "value": "0.5", "radius": ""}
+    assert s["ncomp"] == 0 and s["fields"] == {"uvmin": "", "uvmax": "", "value": "0.5", "radius": "", "npix": "256",
+                                               "cell": "0.25"}
     assert s["save_names"]["model"] == os.path.splitext(s["filename"])[0] + ".mod"
     json.dumps(s)  # all plain JSON
 
@@ -167,12 +172,12 @@ def test_uv_range_and_taper(session, uvfits_file):
     load(session, uvfits_file)
     assert "ok" in on_worker("uvrange", uvmin="1", uvmax="")
     assert "ok" in on_worker("uvtaper", value="0.3", radius="20")
-    uv = call("finish", command="uvtaper")["ok"]["uv"]
+    uv = call("finish", command="uvtaper")["ok"]["fields"]
     assert uv["uvmin"] and not uv["uvmax"]
     assert uv["value"] == "0.3" and uv["radius"]
     assert "between 0 and 1" in on_worker("uvtaper", value="half")["error"]
     assert "ok" in on_worker("uvtaper", value="")
-    assert call("state")["ok"]["uv"]["radius"] == ""
+    assert call("state")["ok"]["fields"]["radius"] == ""
 
 
 def test_smartflag_runs_on_the_worker(session, uvfits_file):
@@ -202,7 +207,7 @@ def test_output_and_changes_reach_the_app(session, uvfits_file, monkeypatch):
     monkeypatch.setattr(sys, "stderr", sys.stderr)
     monkeypatch.setattr(macapp, "_notify", None)
     macapp.connect(ctypes.cast(callback, ctypes.c_void_p).value)
-    assert isinstance(sys.stdout, macapp._Tee) and isinstance(sys.stderr, macapp._Tee)
+    assert isinstance(sys.stdout, commands.Tee) and isinstance(sys.stderr, commands.Tee)
     print("\x1b[1mbold\x1b[0m ± λ")
     on_worker("load", path="")                    # refused: the message is printed too
     texts = "".join(p["text"] for k, p in got if k == "output")
@@ -214,6 +219,7 @@ def test_output_and_changes_reach_the_app(session, uvfits_file, monkeypatch):
     radplot = session._panel("uv").current_plot()
     reloaded = []
     monkeypatch.setattr(radplot, "reload", lambda: reloaded.append(radplot))
+    session.obs.flag(station=session.obs.antennas[0])
     got.clear()
     session._changed_in(vplot)
     assert reloaded == [radplot]
@@ -242,3 +248,58 @@ def test_selftest_line(session):
     line = call("selftest")["ok"]
     assert line.startswith(f"difmapy {difmapy.__version__} app self-test")
     assert "native controls" in line
+
+
+def test_map_size(session, uvfits_file):
+    load(session, uvfits_file)
+    mapplot = session._panel("map").current_plot()
+    assert "ok" in on_worker("mapsize", npix="512", cell="0.1")
+    s = call("finish", command="mapsize")["ok"]["fields"]
+    assert (s["npix"], s["cell"]) == ("512", "0.1") and mapplot.img.image.shape == (512, 512)
+    assert "multiple of 4" in on_worker("mapsize", npix="510", cell="0.1")["error"]
+    assert 'not "wide"' in on_worker("mapsize", npix="512", cell="wide")["error"]
+
+
+def test_a_pane_out_of_the_window_catches_up_when_it_is_back(session, uvfits_file):
+    """While another pane has the whole window, the app takes the other plots out of theirs: they are not drawn meanwhile."""
+    load(session, uvfits_file)
+    for pane in ("time", "map"):
+        call("attach", pane=pane)
+        call("show", pane=pane, width=400, height=300)
+    vplot = session.panels["time"].current_plot()
+    call("detach", pane="time")
+    rev = vplot._revision
+    session.obs.addcmp(2.5, 4.0, -2.5)
+    session.sync()
+    assert vplot._revision == rev
+    call("attach", pane="time")
+    call("show", pane="time", width=800, height=600)
+    assert vplot._revision > rev and vplot.has_model()
+
+
+def test_the_python_pane(session, uvfits_file, scanned_uvfits_file, tmp_path, monkeypatch):
+    """The Python session is a widget hosted like the plots, before any data are loaded too; what is typed there is what the app shows."""
+    from difmapy.plots.console import Console
+
+    monkeypatch.setenv("IPYTHONDIR", str(tmp_path))
+    sent = []
+    monkeypatch.setattr(macapp, "emit", lambda kind, payload=None: sent.append(kind))
+    assert isinstance(call("attach", pane="python")["ok"], int)
+    assert call("show", pane="python", width=500, height=300)["ok"]
+    console = session.console
+    assert isinstance(console, Console) and console.isVisible() and console.isWindow()
+    assert console.windowFlags() & QtCore.Qt.WindowType.SubWindow == QtCore.Qt.WindowType.SubWindow
+    console.execute(f"load({str(uvfits_file)!r}); mapsize(256, 0.25)")
+    assert session.obs is console.shell.namespace["obs"] and call("state")["ok"]["loaded"] and "changed" in sent
+    radplot = session._panel("uv").current_plot()
+    console.execute("addcmp(2.5, 4.0, -2.5)")
+    assert radplot.has_model() and call("state")["ok"]["ncomp"] == 1
+    # A file opened by the app is the session's obs.
+    call("begin", label="load")
+    assert not console.isEnabled()
+    load(session, scanned_uvfits_file[0])
+    assert console.isEnabled() and console.shell.namespace["obs"] is session.obs
+    assert console.shell.namespace["clean"].__self__ is session.obs
+    assert call("detach", pane="python")["ok"] and not console.isVisible()
+    call("shutdown")
+    assert session.console is None

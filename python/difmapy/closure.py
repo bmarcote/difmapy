@@ -19,7 +19,6 @@ import math
 import warnings
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, replace
-from typing import Optional
 
 import numpy as np
 
@@ -64,10 +63,10 @@ class ClosureData:
     def nant(self) -> int:
         return len(self.antennas)
 
-    def take(self, units) -> "ClosureData":
+    def take(self, units) -> ClosureData:
         return replace(self, **{k: getattr(self, k)[units] for k in ("vis", "weight", "u", "v", "time", "if_index")})
 
-    def with_floor(self, floor: float) -> "ClosureData":
+    def with_floor(self, floor: float) -> ClosureData:
         """The same with ``floor * |V|`` added in quadrature to the noise."""
         if not floor:
             return self
@@ -415,7 +414,7 @@ def component_repeats(data: ClosureData, theta: np.ndarray, amp_prior: float = 0
 
 
 def fit_components(data: ClosureData, ncomp: int = 5, amp_prior: float = 0.2, amp_drift: float = 0.05,
-                   field: float = 0.0, seeds: int = 4, swaps: int = 2, starts: Optional[tuple] = None,
+                   field: float = 0.0, seeds: int = 4, swaps: int = 2, starts: tuple | None = None,
                    min_repeat: float = 15.0) -> dict:
     """Up to `ncomp` circular Gaussians fitted with the station gains eliminated; see the module text.
 

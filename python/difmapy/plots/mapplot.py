@@ -32,6 +32,7 @@ import numpy as np
 import pyqtgraph as pg
 from pyqtgraph.Qt import QtCore, QtWidgets
 
+from difmapy.commands import fields
 from difmapy.observation import ROBUST_CHOICES
 from difmapy.plots.base import MODEL_COLOR, PlotWindow, frame_panels, run_if_needed
 from difmapy.plots.contours import contour_levels, contour_segments
@@ -143,6 +144,8 @@ class MapPlot(PlotWindow):
         self._gauss_stage = None
         self._gauss = {}
         self._model_items = []
+        #: `Observation.extent` of the map last drawn.
+        self._extent = None
         #: (path item, level) of every contour on the restored map.
         self._contour_items = []
         #: whether the restored map is drawn with contours ("k").
@@ -297,17 +300,8 @@ class MapPlot(PlotWindow):
         return bar
 
     def _sync_uv(self):
-        """Show the UV range and taper the observation is using, including one set at the prompt. A field typed into is left alone until Enter applies it (not only while it has the focus); without a taper the value field offers `DEFAULT_TAPER_VALUE`."""
-        from difmapy.plots.dashboard import DEFAULT_TAPER_VALUE
-
-        obs = self.obs
-        taper = 0.0 < obs._gauval < 1.0 and obs._gaurad > 0.0
-        values = {
-            "uvmin": format_uvdist(obs._uvmin) if obs._uvmin else "",
-            "uvmax": format_uvdist(obs._uvmax) if obs._uvmax else "",
-            "value": f"{obs._gauval:g}" if taper else f"{DEFAULT_TAPER_VALUE:g}",
-            "radius": format_uvdist(obs._gaurad) if taper else "",
-        }
+        """Show the UV range and taper the observation is using, including one set at the prompt. A field typed into is left alone until Enter applies it (not only while it has the focus)."""
+        values = fields(self.obs)
         for key, edit in self.uv_edits.items():
             if key not in self._uv_typed and not edit.hasFocus():
                 edit.setText(values[key])
@@ -539,6 +533,19 @@ class MapPlot(PlotWindow):
         peak = float(finite.max()) if finite.size else float("nan")
         return f"{title} \u2014 peak {peak:.4g} Jy/beam"
 
+    def _state(self):
+        obs = self.obs
+        return (obs._core.revision, *(getattr(obs, name) for name in obs._IMAGING), tuple(obs.windows), obs._images)
+
+    def _field_changed(self):
+        """Go back to the default view when a new map size leaves the one there is outside the field that can be used."""
+        extent = self.obs.extent
+        if self._extent not in (None, extent):
+            (x0, x1), (y0, y1) = self.plot.vb.viewRange()
+            if max(-x0, x1) > 0.5 * extent[0] or max(-y0, y1) > 0.5 * extent[3]:
+                self.reset_ranges()
+        self._extent = extent
+
     def refresh(self):
         self._sync_weighting()
         self._sync_uv()
@@ -568,6 +575,7 @@ class MapPlot(PlotWindow):
         self._draw_model()
         self._update_histogram()
         self._update_status()
+        self._field_changed()
 
     def _message(self, text):
         self.statusBar().showMessage(text)
@@ -599,7 +607,6 @@ class MapPlot(PlotWindow):
         data = np.asarray(self.img.image) if self.img.image is not None else None
         if data is None:
             return
-        residual = np.asarray(self.obs.dmap)
         vals = np.asarray(self.obs.valid(data), dtype=np.float64).ravel()
         vals = vals[np.isfinite(vals)]
         if vals.size < 8:
@@ -617,7 +624,7 @@ class MapPlot(PlotWindow):
         self._hist_items.append(curve)
         # A Gaussian fitted to the noise: the sigma-clipped moments of
         # the residuals, which excludes the source emission.
-        noise = self.obs.noise_stats(self.obs.valid(residual))
+        noise = self.obs.noise_stats()
         rms = noise["rms"]
         if np.isfinite(rms) and rms > 0:
             width = edges[1] - edges[0]
@@ -687,6 +694,7 @@ class MapPlot(PlotWindow):
             w, h = roi.size()
             wins.append((float(x), float(x + w), float(y), float(y + h)))
         self.obs.windows[:] = wins
+        self._drawn = self._state()  # the display has them already
 
     # ------------------------------------------------------------------
     # model components
@@ -1028,7 +1036,7 @@ class MapPlot(PlotWindow):
             self.result = self.obs.print_mapinfo(quiet=False)
             if not self.embedded:
                 self.close()
-        elif low == "\x1b":  # pragma: no cover - Escape
+        elif ev.key() == QtCore.Qt.Key.Key_Escape and self._gauss_stage is not None:
             self.cancel_gaussian()
         else:
             super().keyPressEvent(ev)

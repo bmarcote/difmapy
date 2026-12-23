@@ -106,7 +106,6 @@ from __future__ import annotations
 import logging
 import math
 from dataclasses import dataclass, field, fields
-from typing import Optional
 
 import numpy as np
 
@@ -222,7 +221,7 @@ class OutlierSettings:
                 raise ValueError(f"outliers: {name} must be >= 0, not {getattr(self, name)}")
 
     @classmethod
-    def from_mapping(cls, values: Optional[dict]) -> "OutlierSettings":
+    def from_mapping(cls, values: dict | None) -> OutlierSettings:
         """Settings from a dict (a configuration section); an unknown key is an error."""
         values = dict(values or {})
         known = {f.name for f in fields(cls)}
@@ -267,7 +266,7 @@ class VisGrid:
     times: np.ndarray
     segment: np.ndarray
     nant: int
-    selected: Optional[np.ndarray] = None
+    selected: np.ndarray | None = None
 
     def __post_init__(self) -> None:
         self.vis = np.asarray(self.vis, dtype=np.complex64)
@@ -373,7 +372,7 @@ def _gaussian_tail(sigma: float) -> float:
     return math.erfc(sigma / math.sqrt(2.0))
 
 
-def selection_sigma(settings: "OutlierSettings", cells: int, selected: int) -> float:
+def selection_sigma(settings: OutlierSettings, cells: int, selected: int) -> float:
     """The antenna threshold (1-D sigma) of a selection of ``selected`` antenna cells out of ``cells`` with data.
 
     A search of all the data blames an antenna at ``antenna_sigma``, which noise alone passes with a tail
@@ -819,8 +818,8 @@ def _outlying(values: np.ndarray, mask: np.ndarray) -> np.ndarray:
 
 
 def _blame(radial: np.ndarray, tangential: np.ndarray, tables: tuple, threshold: float,
-           min_baselines: int, allowed: Optional[np.ndarray] = None,
-           known: Optional[np.ndarray] = None) -> tuple[np.ndarray, np.ndarray]:
+           min_baselines: int, allowed: np.ndarray | None = None,
+           known: np.ndarray | None = None) -> tuple[np.ndarray, np.ndarray]:
     """Which antenna explains the departures of every cell, and every antenna's statistic.
 
     Parameters
@@ -911,7 +910,7 @@ def _smooth_time(values: np.ndarray, seg: _Segments, half: int) -> np.ndarray:
         return np.where(n > 0, total / n, np.nan).astype(np.float32)
 
 
-def _runs_touching(candidate: np.ndarray, mask: np.ndarray, breaks: Optional[np.ndarray]) -> np.ndarray:
+def _runs_touching(candidate: np.ndarray, mask: np.ndarray, breaks: np.ndarray | None) -> np.ndarray:
     """Every run of ``candidate`` along the last axis that holds a ``mask`` cell (``breaks``: forced run starts)."""
     start = candidate.copy()
     start[..., 1:] &= ~candidate[..., :-1] if breaks is None else (~candidate[..., :-1] | breaks[1:])
@@ -972,7 +971,7 @@ def _broadband(flags: np.ndarray, has_data: np.ndarray, fraction: float) -> np.n
     return flags
 
 
-def find_outliers(grid: VisGrid, settings: Optional[OutlierSettings] = None) -> OutlierResult:
+def find_outliers(grid: VisGrid, settings: OutlierSettings | None = None) -> OutlierResult:
     """Find the faulty antennas (and baselines) of one source and the time/frequency ranges to flag.
 
     Parameters

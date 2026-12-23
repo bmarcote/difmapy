@@ -49,8 +49,8 @@ python -c "import difmapy; print(difmapy.__version__)"
 
 ## Requirements
 
-- Python 3.11 or newer; numpy, astropy, IPython, pyqtgraph and PySide6
-  are installed with it. Without a display - on a server, in CI, in a
+- Python 3.11 or newer; numpy, astropy, IPython, pyqtgraph and Qt
+  (PySide6-Essentials) are installed with it. Without a display - on a server, in CI, in a
   notebook - plots are drawn off-screen instead; see
   [Plots](guide/plots.md#notebooks-and-pipelines).
 - **casatools** to read and write Measurement Sets and CASA calibration

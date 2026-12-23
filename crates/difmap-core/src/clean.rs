@@ -432,3 +432,59 @@ pub fn map_stats(map: &[f32], nx: usize, ny: usize) -> MapStats {
         maxpos,
     }
 }
+
+/// Mean and standard deviation of pixels, and how many there were.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct Moments {
+    pub mean: f64,
+    pub rms: f64,
+    pub npix: usize,
+}
+
+/// The moments of the finite pixels, all of them and after clipping:
+/// pixels further than `nsigma` rms from the mean are dropped and the
+/// rest measured again, until nothing changes, or `niter` times, or
+/// fewer than 16 would be left.
+pub fn clipped_moments(pixels: &[f32], nsigma: f64, niter: usize) -> (Moments, Moments) {
+    let measure = |centre: f64, limit: f64| {
+        // Sums about the centre, which is near the mean: nothing to cancel.
+        let chunks: Vec<(usize, f64, f64)> = pixels
+            .par_chunks(1 << 16)
+            .map(|chunk| {
+                let (mut n, mut sum, mut square) = (0usize, 0.0f64, 0.0f64);
+                for &p in chunk {
+                    let d = f64::from(p) - centre;
+                    if d.abs() < limit {
+                        n += 1;
+                        sum += d;
+                        square += d * d;
+                    }
+                }
+                (n, sum, square)
+            })
+            .collect();
+        // Added up in order: the same result however many threads there are.
+        let (n, sum, square) =
+            chunks.iter().fold((0, 0.0, 0.0), |a, b| (a.0 + b.0, a.1 + b.1, a.2 + b.2));
+        let count = n.max(1) as f64;
+        let shift = sum / count;
+        Moments { mean: centre + shift, rms: (square / count - shift * shift).max(0.0).sqrt(), npix: n }
+    };
+    let rough = measure(0.0, f64::INFINITY);
+    let all = measure(rough.mean, f64::INFINITY);
+    let mut kept = all;
+    for _ in 0..niter {
+        if kept.rms <= 0.0 {
+            break;
+        }
+        let next = measure(kept.mean, nsigma * kept.rms);
+        if next.npix < 16 {
+            return (all, Moments { npix: next.npix, ..kept });
+        }
+        if next == kept {
+            break;
+        }
+        kept = next;
+    }
+    (all, kept)
+}

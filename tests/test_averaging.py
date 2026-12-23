@@ -168,3 +168,74 @@ def test_loaders_document_their_shared_parameters_identically():
         for name, text in entries(fn).items():
             if name != "path":
                 assert text == ref[name], f"{fn.__qualname__}: {name}"
+
+
+@pytest.fixture()
+def uneven(uvfits_file):
+    """Calibrated, shifted, partly flagged data with weights of their own."""
+    o = difmapy.load(uvfits_file)
+    rng = np.random.default_rng(3)
+    flags = rng.random(o.flags.shape) < 0.3
+    flags[:40] = True                                   # and whole bins without any good data
+    o._core.set_flags(flags)
+    amp, phs, bad = (np.asarray(x) for x in o._core.gains())
+    o._core.set_gains(rng.uniform(0.7, 1.4, amp.shape).astype(np.float32),
+                      rng.uniform(-3, 3, phs.shape).astype(np.float32), rng.random(bad.shape) < 0.05)
+    o.shift(1.5, -0.7)
+    return o
+
+
+@pytest.mark.parametrize("scatter", [False, True])
+def test_time_averages_are_the_weighted_means(uneven, scatter):
+    o, width = uneven, 97.0
+    vis, wt = (np.asarray(x) for x in o._core.calibrated_cube(apply_shift=True))
+    time, a1, a2, *uvw = (np.asarray(x) for x in o._core.rows())
+    uvw, inttime = np.stack(uvw, axis=1), np.asarray(o._core.inttimes())
+    avg = o.uvaver(width, doscatter=scatter)
+    out, owt = (np.asarray(x) for x in avg._core.calibrated_cube())
+    otime, o1, o2, *ouvw = (np.asarray(x) for x in avg._core.rows())
+    ouvw, oint = np.stack(ouvw, axis=1), np.asarray(avg._core.inttimes())
+    bins = np.floor(time / width).astype(int)
+    expected = sorted({(b, i, j) for b, i, j in zip(bins, a1, a2)})
+    assert len(expected) == avg._core.nrow < o._core.nrow
+    dead = 0
+    for k, (b, i, j) in enumerate(expected):
+        rows = (bins == b) & (a1 == i) & (a2 == j)
+        assert (o1[k], o2[k]) == (i, j) and oint[k] == pytest.approx(inttime[rows].sum())
+        w = np.where(wt[rows] > 0, wt[rows], 0).astype(float)
+        mean = (w * vis[rows]).sum(axis=0) / np.where(w.sum(axis=0) > 0, w.sum(axis=0), 1)
+        np.testing.assert_allclose(out[k], mean, atol=2e-5)
+        total, n = w.sum(axis=0), (w > 0).sum(axis=0)
+        if scatter:
+            square = np.where(w > 0, np.abs(vis[rows] - mean) ** 2, 0).sum(axis=0)
+            with np.errstate(divide="ignore", invalid="ignore"):
+                total = np.where(n > 1, n * (n - 1) / square, total)
+        np.testing.assert_allclose(owt[k], total, rtol=1e-3)
+        row = w.sum(axis=(1, 2)) if w.any() else np.ones(rows.sum())
+        np.testing.assert_allclose(ouvw[k], (row[:, None] * uvw[rows]).sum(axis=0) / row.sum(), rtol=1e-9)
+        dead += not w.any()
+    assert dead                                         # those are deleted, not averaged
+    # One time for all the baselines of a bin: they are one integration.
+    assert avg._core.ntimes == len(set(bins))
+    with pytest.raises(ValueError, match="positive"):
+        o.uvaver(0)
+
+
+def test_channel_averages_are_the_weighted_means(uneven):
+    o = uneven
+    vis, wt = (np.asarray(x) for x in o._core.calibrated_cube(apply_shift=True))
+    used = np.zeros(NCHAN * NIF, dtype=bool)
+    used[1:NCHAN * NIF - 1] = True
+    avg = o.chanaver(2, channels=[(1, NCHAN * NIF - 2)])
+    out, owt = (np.asarray(x) for x in avg._core.calibrated_cube())
+    for c in range(NCHAN * NIF // 2):
+        at = np.flatnonzero(used & (np.arange(NCHAN * NIF) // 2 == c))
+        w, v = wt[:, at].astype(float), vis[:, at]
+        good = (w > 0).any(axis=1, keepdims=True)
+        w = np.where(good, np.maximum(w, 0), -w)        # the flagged ones where there is nothing else
+        np.testing.assert_allclose(out[:, c], (w * v).sum(axis=1) / w.sum(axis=1), atol=2e-5)
+        np.testing.assert_allclose(owt[:, c], np.where(good[:, 0], 1, -1) * w.sum(axis=1), rtol=1e-5)
+    with pytest.raises(ValueError, match="invalid channel range"):
+        o.chanaver(2, channels=[(0, NCHAN * NIF)])
+    with pytest.raises(ValueError, match="negative"):
+        o.chanaver(-1)

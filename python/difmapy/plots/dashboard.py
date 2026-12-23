@@ -1,32 +1,24 @@
 """The dashboard: every view of a session in one window, kept in step.
 
-Four panels: the time and frequency views of the visibilities (vplot, tplot, possm) top left, the uv-distance views and the gain corrections (radplot, projplot, corplot) top right, the map (mapplot) bottom left, and the controls bottom right - loading a file, the calibration commands and the smart flagger, the UV range and taper, and an output tab that shows everything the session prints, with buttons to save its products.
+Four panels: the time and frequency views of the visibilities (vplot, tplot, possm) top left, the uv-distance views and the gain corrections (radplot, projplot, corplot) top right, the map (mapplot) bottom left, and the controls bottom right - loading a file, the calibration commands and the smart flagger, the UV range, the taper and the map size; an output tab that shows everything the session prints, with buttons to save its products; and a Python tab, an interactive session on the observation shown (`difmapy.plots.console`). The button at the right of a panel's tabs gives it the whole window, and gives the window back.
 
-The plots are the ordinary plot windows, embedded: they keep their keys, flagging and status lines. Whatever changes the data or the model in one of them - a flag edit, a CLEAN, a fit - or from the controls reloads the others, as ``r`` would; a plot in a tab that is not shown is reloaded when its tab is next opened.
+The plots are the ordinary plot windows, embedded: they keep their keys, flagging and status lines. Whatever changes the data, the model or the imaging - a flag edit, a CLEAN, the controls, a command typed in the Python tab or at the prompt - reloads the plots it leaves out of date, as ``r`` would; one in a tab that is not shown is reloaded when it next is.
 """
 
 from __future__ import annotations
 
+import functools
 import os
-import re
 import sys
 
-import pyqtgraph as pg
 from pyqtgraph.Qt import QtCore, QtGui, QtWidgets
 
+from difmapy import commands
+from difmapy.commands import BAYES_MODELS, SAVERS, Tee, UserError
+from difmapy.plots import macglass, style
 from difmapy.plots.base import PlotWindow, run_if_needed
 
 __all__ = ["Dashboard", "dashboard"]
-
-#: Source models the Bayesian `gscale` may compare, as the Gscale card offers
-#: them (with Bayes ticked), and which of them are ticked to begin with.
-BAYES_MODELS = (("clean", False), ("gauss1", True), ("gauss2", True), ("gauss3", True))
-#: Taper value the Taper card offers while no taper is set (the taper at the radius typed next to it).
-DEFAULT_TAPER_VALUE = 0.5
-
-#: Terminal escape codes (the bold of the modelfit report), which the
-#: output tab shows as plain text.
-_ANSI = re.compile(r"\x1b\[[0-9;]*m")
 
 
 def _plot_factories():
@@ -42,48 +34,9 @@ def _plot_factories():
         "uv": (("radplot", lambda o: RadPlot(o)),
                ("projplot", lambda o: RadPlot(o, projection_deg=0.0)),
                ("corplot", lambda o: CorPlot(o))),
-        # The UV range and taper are set in the Main tab, so the map
-        # panel goes without its own copy of those fields.
+        # The UV range and taper are set in the Main tab, so the map goes without its own copy of those fields.
         "map": (("mapplot", lambda o: MapPlot(o, uv_controls=False)),),
     }
-
-
-class _Tee(QtCore.QObject):
-    """A stand-in for ``sys.stdout`` that passes everything on to the real one and also emits it, for the output tab. The signal is delivered in the GUI thread whichever thread printed."""
-
-    text = QtCore.Signal(str)
-
-    def __init__(self, original):
-        super().__init__()
-        self._original = original
-
-    def write(self, s):
-        # The tab first: whatever happens to the stream below, the output
-        # is shown. And printing must never fail what printed: a report
-        # with a "±" on an ASCII stdout (the app started from Finder, a
-        # terminal without a UTF-8 locale) raised UnicodeEncodeError - a
-        # ValueError - which mapplot took for a failed fit and undid it.
-        if s:
-            self.text.emit(s)
-        if self._original is not None:
-            try:
-                self._original.write(s)
-            except UnicodeEncodeError:
-                enc = getattr(self._original, "encoding", None) or "ascii"
-                self._original.write(s.encode(enc, "backslashreplace").decode(enc))
-            except (OSError, ValueError):  # a closed or broken stream
-                pass
-        return len(s)
-
-    def flush(self):
-        if self._original is not None:
-            self._original.flush()
-
-    def isatty(self):
-        return bool(self._original is not None and self._original.isatty())
-
-    def __getattr__(self, name):
-        return getattr(self._original, name)
 
 
 class _PlotPanel(QtWidgets.QTabWidget):
@@ -95,11 +48,10 @@ class _PlotPanel(QtWidgets.QTabWidget):
         self.specs = list(specs)
         #: tab index -> the embedded plot, once built
         self.plots: dict[int, PlotWindow] = {}
-        #: tabs whose plot is out of date (reloaded when shown)
-        self.stale: set[int] = set()
-        from difmapy.plots import style
-
-        self.setTabBarAutoHide(True)
+        #: tab index -> the data for which its plot could not be built
+        self._failed: dict = {}
+        #: Out of sight (another panel has the window): it catches up when it is back.
+        self.paused = False
         # Native tabs (a segmented control) in the macOS app; the flat
         # document-mode bar, which the web style underlines, elsewhere.
         self.setDocumentMode(not style.native_controls())
@@ -108,90 +60,102 @@ class _PlotPanel(QtWidgets.QTabWidget):
             lay = QtWidgets.QVBoxLayout(page)
             lay.setContentsMargins(0, 0, 0, 0)
             self.addTab(page, label)
-        self.currentChanged.connect(self._shown)
+        self.currentChanged.connect(lambda _index: self.sync())
 
-    def _shown(self, index):
-        if index < 0:
-            return
-        if index not in self.plots:
-            self.build(index)
-        elif index in self.stale:
-            self.stale.discard(index)
-            self.dash._reload(self.plots[index])
-
-    def build(self, index):
-        """Build the plot of tab `index` for the dashboard's observation (or a note asking for one)."""
-        page = self.widget(index)
-        lay = page.layout()
+    def _put(self, index, widget=None):
+        """`widget` as the only thing in the page of tab `index`."""
+        lay = self.widget(index).layout()
         while lay.count():
-            w = lay.takeAt(0).widget()
-            if w is not None:
-                w.deleteLater()
+            old = lay.takeAt(0).widget()
+            if old is not None:
+                old.deleteLater()
+        if widget is not None:
+            lay.addWidget(widget)
+
+    def _data(self):
+        """The observation and the state it is in; None without one."""
         obs = self.dash.obs
-        if obs is None:
-            note = QtWidgets.QLabel("No data loaded: choose a file in the Main tab.")
-            note.setAlignment(QtCore.Qt.AlignmentFlag.AlignCenter)
-            lay.addWidget(note)
-            return None
+        return None if obs is None else (id(obs), obs._core.revision)
+
+    def _note(self, index, text):
+        """Say in tab `index` why there is no plot, and leave it at that until the data change."""
+        note = QtWidgets.QLabel(text)
+        note.setWordWrap(True)
+        note.setAlignment(QtCore.Qt.AlignmentFlag.AlignCenter)
+        self._put(index, note)
+        self._failed[index] = self._data()
+
+    def _build(self, index):
+        """Build the plot of tab `index` for the dashboard's observation (or a note asking for one)."""
+        if self.dash.obs is None:
+            self._note(index, "No data loaded: choose a file in the Main tab.")
+            return
         label, make = self.specs[index]
         try:
-            plot = make(obs)
+            plot = make(self.dash.obs)
         except Exception as exc:  # e.g. corplot before any calibration
             print(f"dashboard: {label} could not be drawn: {exc}")
-            note = QtWidgets.QLabel(f"{label}: {exc}")
-            note.setWordWrap(True)
-            note.setAlignment(QtCore.Qt.AlignmentFlag.AlignCenter)
-            lay.addWidget(note)
-            return None
+            self._note(index, f"{label}: {exc}")
+            return
         plot.embedded = True
         plot.on_change = self.dash._changed_in
         plot.setWindowFlags(QtCore.Qt.WindowType.Widget)
-        lay.addWidget(plot)
+        self._put(index, plot)
         plot.show()
         self.plots[index] = plot
-        self.stale.discard(index)
-        return plot
 
     def current_plot(self):
         return self.plots.get(self.currentIndex())
 
-    def sync(self, source=None):
-        """Reload the plot on show (unless it is `source`, which is up to date) and mark the hidden ones stale."""
-        for index, plot in self.plots.items():
-            if plot is source:
-                continue
-            if index == self.currentIndex():
-                self.dash._reload(plot)
-            else:
-                self.stale.add(index)
+    def sync(self, force=False):
+        """Bring the plot on show up to date if anything it draws has changed (or with `force`, anyway); build it if it is not there. Those in hidden tabs wait until they are shown."""
+        index = self.currentIndex()
+        if self.paused or index < 0:
+            return
+        plot = self.plots.get(index)
+        if plot is None:
+            if index not in self._failed or self._failed[index] != self._data():
+                self._build(index)
+        elif force or plot.outdated():
+            try:
+                plot.reload()
+            except Exception as exc:
+                print(f"dashboard: could not reload {plot.windowTitle()}: {exc}")
+
+    def pause(self, on):
+        """Stop following the data while out of sight, or catch up."""
+        self.paused = bool(on)
+        self.sync()
 
     def rebuild(self):
         """Throw every plot away and build the one on show again (a new observation)."""
         for plot in self.plots.values():
             plot.on_change = None
         self.plots.clear()
-        self.stale.clear()
+        self._failed.clear()
         for index in range(self.count()):
-            lay = self.widget(index).layout()
-            while lay.count():
-                w = lay.takeAt(0).widget()
-                if w is not None:
-                    w.deleteLater()
-        self.build(self.currentIndex())
+            self._put(index)
+        self.sync()
 
 
 class Dashboard(PlotWindow):
     """Every view of a session in one window, kept in step (see the module docstring).
 
-    `obs` may be None: the plots then wait for a file to be loaded from the Main tab. `on_load` is called with each observation loaded there, which is how the ``difmapy`` prompt rebinds its commands to it.
+    `obs` may be None: the plots then wait for a file to be loaded, from the Main or the Python tab. `on_load` is called with each observation loaded. `namespace` is the dict of names the Python tab works on - the ``difmapy`` prompt gives its own - or None for one of its own: `obs` and difmap's commands, bound to it.
     """
 
     DEFAULT_SIZE = (1850, 1150)
 
-    def __init__(self, obs=None, on_load=None):
+    #: What the session prints, for the output tab; delivered in the GUI thread whichever thread printed.
+    printed = QtCore.Signal(str)
+
+    def __init__(self, obs=None, on_load=None, namespace=None):
         super().__init__("difmapy dashboard")
         self.obs = obs
         self.on_load = on_load
+        self.namespace = namespace
+        #: The session in the Python tab, once that has been opened.
+        self.console = None
         factories = _plot_factories()
         self.time_panel = _PlotPanel(self, factories["time"])
         self.uv_panel = _PlotPanel(self, factories["uv"])
@@ -199,12 +163,14 @@ class Dashboard(PlotWindow):
         self.panels = (self.time_panel, self.uv_panel, self.map_panel)
 
         self.tabs = QtWidgets.QTabWidget()
-        from difmapy.plots import style
-
         self.tabs.setObjectName("dashboardControls")
         self.tabs.setDocumentMode(not style.native_controls())
         self.tabs.addTab(self._make_main(), "Main")
         self.tabs.addTab(self._make_output(), "Output")
+        self.python_page = QtWidgets.QWidget()
+        self.python_page.setObjectName("controlsPage")
+        self.tabs.addTab(self.python_page, "Python")
+        self.tabs.currentChanged.connect(lambda _index: self._tab_shown())
         self.apply_style()
 
         top = QtWidgets.QSplitter(QtCore.Qt.Orientation.Horizontal)
@@ -216,7 +182,8 @@ class Dashboard(PlotWindow):
         rows = QtWidgets.QSplitter(QtCore.Qt.Orientation.Vertical)
         rows.addWidget(top)
         rows.addWidget(bottom)
-        for s in (top, bottom, rows):
+        self._splitters = (rows, top, bottom)
+        for s in self._splitters:
             s.setChildrenCollapsible(False)
         self.setCentralWidget(rows)
         w, h = self.width(), self.height()
@@ -224,31 +191,45 @@ class Dashboard(PlotWindow):
         bottom.setSizes([w // 2, w // 2])
         rows.setSizes([h // 2, h // 2])
 
+        #: The panel that has the whole window, or None, and the sizes to give back.
+        self.expanded = None
+        self._sizes = None
+        self.expand_buttons = {}
+        for tabs in (*self.panels, self.tabs):
+            button = QtWidgets.QToolButton()
+            button.setObjectName("expand")  # its picture is in the style sheet
+            button.setCheckable(True)
+            button.setFocusPolicy(QtCore.Qt.FocusPolicy.NoFocus)
+            button.setToolTip("give this panel the whole window, or go back to all four (F11; Esc goes back)")
+            button.clicked.connect(lambda _on, t=tabs: self.expand(None if self.expanded is t else t))
+            tabs.setCornerWidget(button)
+            self.expand_buttons[tabs] = button
+
         # Everything the session prints also goes to the output tab -
         # commands typed at the prompt as well as the dashboard's own.
         # Whatever replaces sys.stdout later (a test harness, %capture)
-        # would cut the tab off, so the tee is checked again before every
-        # action and every half second, and put back on top if needed.
-        self._tee = None
-        self._ensure_tee()
-        self._tee_timer = QtCore.QTimer(self)
-        self._tee_timer.timeout.connect(self._ensure_tee)
-        self._tee_timer.timeout.connect(self._sync_uv_fields)
-        self._tee_timer.start(500)
-        self.destroyed.connect(lambda *_, d=self: _restore_stdout(d._tee))
+        # would cut the tab off, so it is seen to again before every
+        # action and every half second. That is also when the dashboard
+        # catches up with what was done at the prompt.
+        self.printed.connect(self._append_output)
+        self._listener = self.printed.emit
+        self._listen()
+        self._timer = QtCore.QTimer(self)
+        self._timer.timeout.connect(self._listen)
+        self._timer.timeout.connect(self.follow)
+        self._timer.start(500)
+        self.destroyed.connect(functools.partial(_stop_listening, self._listener))
 
         self._set_title()
-        for panel in self.panels:
-            panel.build(panel.currentIndex())
+        self.sync()
         self.statusBar().showMessage(
-            "the panels follow each other: flag, clean or fit in one and the rest reload | r: reload all")
+            "the panels follow each other: flag, clean or fit in one and the rest reload | "
+            "F11: one panel in the whole window | r: reload all")
 
     # ---- the controls -------------------------------------------------
 
     def _make_main(self):
         """The Main tab: cards of controls, each action's options under its button."""
-        from difmapy.plots import style
-
         page = QtWidgets.QWidget()
         page.setObjectName("controlsPage")
         scroll = QtWidgets.QScrollArea()
@@ -375,16 +356,16 @@ class Dashboard(PlotWindow):
         cal.addWidget(card, 1)
         col.addLayout(cal)
 
-        # -- imaging: the UV range and the taper, in M-lambda unless a
-        # unit is typed ("500k"); the button (or Enter) applies --
+        # -- imaging: the UV range and the taper (in M-lambda unless a unit is typed, "500k") and the map; the
+        # button, or Enter in a field, applies --
         col.addWidget(_section("IMAGING"))
         img = QtWidgets.QHBoxLayout()
         img.setSpacing(10)
-        self.uv_edits = {}
+        self.field_edits = {}
         # Fields typed into but not applied yet: the periodic sync must not overwrite them.
-        self._uv_typed = set()
+        self._typed = set()
 
-        def uv_card(name, apply, fields):
+        def field_card(name, apply, fields, note):
             card, lay, button = _action_card(name, apply)
             row = QtWidgets.QHBoxLayout()
             for key, label, placeholder, tip in fields:
@@ -392,30 +373,38 @@ class Dashboard(PlotWindow):
                 e.setPlaceholderText(placeholder)
                 e.setToolTip(tip)
                 e.returnPressed.connect(lambda: apply())
-                e.textEdited.connect(lambda _text, k=key: self._uv_typed.add(k))
-                self.uv_edits[key] = e
+                e.textEdited.connect(lambda _text, k=key: self._typed.add(k))
+                self.field_edits[key] = e
                 row.addLayout(_labelled(label, e), 1)
             lay.addLayout(row)
-            hint = QtWidgets.QLabel("M\u03bb, or with a unit: 500k, 2e7 lambda")
+            hint = QtWidgets.QLabel(note)
             hint.setObjectName("hint")
+            hint.setWordWrap(True)
             lay.addWidget(hint)
+            lay.addStretch(1)
             img.addWidget(card, 1)
             return button
 
-        self.uvrange_button = uv_card("UV range", self.run_uvrange, (
+        units = "M\u03bb, or with a unit: 500k, 2e7 lambda"
+        self.uvrange_button = field_card("UV range", self.run_uvrange, (
             ("uvmin", "Min", "0", "shortest UV radius imaged: M-lambda, or with a unit (500k)"),
-            ("uvmax", "Max", "no limit", "longest UV radius imaged; empty for no limit")))
-        self.uvtaper_button = uv_card("Taper", self.run_uvtaper, (
+            ("uvmax", "Max", "no limit", "longest UV radius imaged; empty for no limit")), units)
+        self.uvtaper_button = field_card("Taper", self.run_uvtaper, (
             ("value", "Value", "none", "the taper at the radius, between 0 and 1 (default 0.5); empty for no taper"),
-            ("radius", "Radius", "", "UV radius where the taper falls to the value: M-lambda, or with a unit")))
+            ("radius", "Radius", "", "UV radius where the taper falls to the value: M-lambda, or with a unit")), units)
+        self.mapsize_button = field_card("Map size", self.run_mapsize, (
+            ("npix", "Pixels", "automatic", "pixels a side, a multiple of 4 (powers of 2 are fastest); "
+                                            "or width x height, 2048x1024"),
+            ("cell", "Cell (mas)", "automatic", "size of a pixel in mas: a few of them should fit across the beam")),
+            "an empty field is chosen from the data")
         col.addLayout(img)
-        self._sync_uv_fields()
+        self._sync_fields()
 
         col.addStretch(1)
         row = QtWidgets.QHBoxLayout()
         row.addStretch(1)
         reload_all = QtWidgets.QPushButton("Reload all")
-        reload_all.setToolTip("re-read the data in every panel (after changes made at the prompt)")
+        reload_all.setToolTip("read the data again in every panel")
         reload_all.clicked.connect(lambda: self.reload())
         row.addWidget(reload_all)
         col.addLayout(row)
@@ -425,23 +414,14 @@ class Dashboard(PlotWindow):
         outer.addWidget(scroll)
         return page
 
-    def _sync_uv_fields(self):
-        """Show the observation's UV range and taper in the Main tab, so that a change made in the map panel or at the prompt shows here too. A field typed into is left alone until its card is applied (`_uv_typed`), not only while it has the focus: moving to the next field, or to the button, must not wipe what was typed. Without a taper the value field offers `DEFAULT_TAPER_VALUE`."""
-        from difmapy.units import format_uvdist
-
-        obs = self.obs
-        if obs is None:
+    def _sync_fields(self):
+        """Show the observation's UV range, taper and map size in the Main tab, so that a change made in the map panel or in Python shows here too. A field typed into is left alone until its card is applied (`_typed`), not only while it has the focus: moving to the next field, or to the button, must not wipe what was typed."""
+        if self.obs is None:
             return
-        taper = 0.0 < obs._gauval < 1.0 and obs._gaurad > 0.0
-        values = {
-            "uvmin": format_uvdist(obs._uvmin) if obs._uvmin else "",
-            "uvmax": format_uvdist(obs._uvmax) if obs._uvmax else "",
-            "value": f"{obs._gauval:g}" if taper else f"{DEFAULT_TAPER_VALUE:g}",
-            "radius": format_uvdist(obs._gaurad) if taper else "",
-        }
-        for key, e in self.uv_edits.items():
-            if key not in self._uv_typed and not e.hasFocus() and e.text() != values[key]:
-                e.setText(values[key])
+        for key, text in commands.fields(self.obs).items():
+            e = self.field_edits[key]
+            if key not in self._typed and not e.hasFocus() and e.text() != text:
+                e.setText(text)
 
     def _make_output(self):
         """The Output tab: what the session prints, and the buttons that save its products."""
@@ -470,30 +450,68 @@ class Dashboard(PlotWindow):
         lay.addWidget(card)
         return page
 
+    def _tab_shown(self):
+        """The Python tab starts its session when it is first opened."""
+        if self.tabs.currentWidget() is not self.python_page:
+            return
+        if self.console is None:
+            from difmapy import cli
+            from difmapy.plots.console import Console
+
+            if self.namespace is None:
+                self.namespace = cli.make_namespace(self.obs)
+                self.namespace["dashboard"] = lambda: self
+            self.console = Console(self.namespace, cli.CONSOLE_BANNER + " Ctrl+C stops.")
+            self.console.starts.connect(self._listen)
+            self.console.ran.connect(self.follow)
+            lay = QtWidgets.QVBoxLayout(self.python_page)
+            lay.setContentsMargins(14, 10, 14, 14)
+            lay.addWidget(self.console)
+        self.console.setFocus()
+
+    def expand(self, panel=None):
+        """Give the whole window to `panel` (one of `panels`, or `tabs`), whichever of its tabs is shown; None shows all four again, as they were. The others are left alone meanwhile, and catch up when they are back."""
+        rows, top, bottom = self._splitters
+        if self.expanded is None and panel is not None:
+            self._sizes = [s.sizes() for s in self._splitters]
+        for tabs, button in self.expand_buttons.items():
+            tabs.setVisible(panel in (None, tabs))
+            button.setChecked(tabs is panel)
+        top.setVisible(panel in (None, self.time_panel, self.uv_panel))
+        bottom.setVisible(panel in (None, self.map_panel, self.tabs))
+        if panel is None and self._sizes is not None:
+            for splitter, sizes in zip(self._splitters, self._sizes):
+                splitter.setSizes(sizes)
+        self.expanded = panel
+        for p in self.panels:
+            p.pause(panel not in (None, p))
+
+    def _panel_in_use(self):
+        """The panel that has the keyboard, or None."""
+        w = self.focusWidget()
+        while w is not None and w not in self.expand_buttons:
+            w = w.parentWidget()
+        return w
+
     def apply_style(self, glass=None):
         """Style the controls for the platform and the system's light or dark appearance (`difmapy.plots.style`). The window is opaque; on macOS ``$DIFMAPY_GLASS=1`` puts it on a glass background instead (`difmapy.plots.macglass`)."""
-        from difmapy.plots import macglass, style
-
         if glass is None:
             glass = macglass.enable(self)
         self.glass = int(glass)
         style.apply(QtWidgets.QApplication.instance(), glass=bool(self.glass))
         return self.glass
 
-    def _ensure_tee(self):
-        """Put the output tab's tee on ``sys.stdout``, unless it is there."""
-        if self._tee is not None and sys.stdout is self._tee:
-            return
-        if self._tee is not None:
-            self._tee.text.disconnect(self._append_output)
-        self._tee = _Tee(sys.stdout)
-        self._tee.text.connect(self._append_output)
-        sys.stdout = self._tee
+    def _listen(self):
+        """Have the output tab told what is printed, through whatever ``sys.stdout`` is by now."""
+        if not isinstance(sys.stdout, Tee):
+            sys.stdout = Tee(sys.stdout)
+        if self._listener not in sys.stdout.listeners:
+            sys.stdout.listeners.append(self._listener)
 
     def _append_output(self, text):
         cursor = self.output.textCursor()
         cursor.movePosition(QtGui.QTextCursor.MoveOperation.End)
-        cursor.insertText(_ANSI.sub("", text))
+        cursor.insertText(text)
         self.output.setTextCursor(cursor)
         self.output.ensureCursorVisible()
 
@@ -544,211 +562,125 @@ class Dashboard(PlotWindow):
 
     # ---- actions --------------------------------------------------------
 
-    def _run(self, label, fn, data_changed=True):
-        """Run `fn` with a busy cursor, report a failure instead of raising it, and bring every panel up to date afterwards (only the map when `data_changed` is False: the UV range and taper change nothing else on show). Returns what `fn` returned, or None on failure."""
-        self._ensure_tee()
+    def _run(self, label, fn, *args, applied=(), **kwargs):
+        """Run a command of `difmapy.commands` with a busy cursor, report a failure instead of raising it, and bring the panels up to date. The fields named in `applied` show what is in effect again. Returns what the command did, or None on failure."""
+        self._listen()
         QtWidgets.QApplication.setOverrideCursor(QtCore.Qt.CursorShape.WaitCursor)
         self.statusBar().showMessage(f"{label}...")
         QtWidgets.QApplication.processEvents()
         try:
-            out = fn()
+            out = fn(*args, **kwargs)
         except Exception as exc:
-            print(f"{label}: {exc}")
+            print(exc if isinstance(exc, UserError) else f"{label}: {exc}")
             self.statusBar().showMessage(f"{label} failed: {exc}")
             return None
         finally:
             QtWidgets.QApplication.restoreOverrideCursor()
         self.statusBar().showMessage(f"{label}: done")
-        if data_changed:
-            self.sync()
-        else:
-            self.map_panel.sync()
-        self._sync_uv_fields()
+        self._typed.difference_update(applied)
+        self.follow()
         return out
-
-    def _need_model(self, what):
-        self._ensure_tee()
-        if self.obs is None:
-            print(f"{what}: no data loaded")
-            return False
-        if not self.obs.model:
-            # Calibrating against an empty model gives NaN gains, which
-            # would poison the data.
-            print(f"{what}: there is no model yet - CLEAN (c) or fit (m, f) one in the map first")
-            return False
-        return True
 
     def load(self, path=None, timeavg=None, freqavg=None):
         """Load a file into the dashboard, as `difmapy.load` does, and rebuild every plot for it. The arguments default to what the Main tab holds; `timeavg` and `freqavg` take what `load` takes (a time with a unit, a channel count or "all")."""
-        import difmapy
-
-        self._ensure_tee()
-        path = (path or self.file_edit.text()).strip()
-        if not path:
-            print("load: choose a file first")
-            return None
-        timeavg = timeavg if timeavg is not None else (self.timeavg_edit.text().strip() or None)
-        if freqavg is None:
-            text = self.freqavg_edit.text().strip()
-            freqavg = None if not text else ("all" if text.lower() == "all" else int(text))
-        self.file_edit.setText(path)
-
-        def go():
-            obs = difmapy.load(path, timeavg=timeavg, freqavg=freqavg)
-            obs.header()
-            return obs
-
-        QtWidgets.QApplication.setOverrideCursor(QtCore.Qt.CursorShape.WaitCursor)
-        try:
-            obs = go()
-        except Exception as exc:
-            print(f"load: could not load {path}: {exc}")
-            return None
-        finally:
-            QtWidgets.QApplication.restoreOverrideCursor()
-        self.obs = obs
-        self._set_title()
-        self._sync_uv_fields()
-        for panel in self.panels:
-            panel.rebuild()
-        if self.on_load is not None:
-            self.on_load(obs)
+        path = path or self.file_edit.text()
+        self.file_edit.setText(os.fspath(path))
+        obs = self._run("load", commands.load, path,
+                        self.timeavg_edit.text() if timeavg is None else timeavg,
+                        self.freqavg_edit.text() if freqavg is None else freqavg)
+        if obs is not None:
+            self.show_observation(obs)
         return obs
 
-    def _uv_text(self, key):
-        return self.uv_edits[key].text().strip()
+    def show_observation(self, obs):
+        """Take over another observation: every plot is made anew, and `obs` and the commands of the Python tab and the prompt are of this one."""
+        self.obs = obs
+        if self.namespace is not None:
+            from difmapy import cli
+
+            cli.rebind(self.namespace, obs)
+        self._typed.clear()
+        self._set_title()
+        for panel in self.panels:
+            panel.rebuild()
+        self._sync_fields()
+        if self.on_load is not None:
+            self.on_load(obs)
+
+    def _fields(self, *keys):
+        return {"applied": keys, **{key: self.field_edits[key].text() for key in keys}}
 
     def run_uvrange(self):
-        """Image only the visibilities between the UV radii of the UV range row (`uvrange`: M-lambda, or a number with a unit; an empty max is no limit), and re-image."""
-        if self.obs is None:
-            print("uvrange: no data loaded")
-            return None
-        lo, hi = self._uv_text("uvmin") or 0.0, self._uv_text("uvmax") or 0.0
-
-        def go():
-            self.obs.uvrange(lo, hi)
-            self._uv_typed.difference_update(("uvmin", "uvmax"))
-            self._uv_report("uvrange")
-            return True
-
-        return self._run("uvrange", go, data_changed=False)
+        """Image only the visibilities between the UV radii of the UV range card, and re-image."""
+        return self._run("uvrange", commands.uvrange, self.obs, **self._fields("uvmin", "uvmax"))
 
     def run_uvtaper(self):
-        """Taper the gridding weights with the Taper row's value and radius (`uvtaper`: M-lambda, or a number with a unit; an empty value turns it off), and re-image."""
-        if self.obs is None:
-            print("uvtaper: no data loaded")
-            return None
-        text, radius = self._uv_text("value"), self._uv_text("radius") or 0.0
+        """Taper the gridding weights with the Taper card's value and radius, and re-image."""
+        return self._run("uvtaper", commands.uvtaper, self.obs, **self._fields("value", "radius"))
 
-        def go():
-            # Read inside the run, so a typo is reported rather than raised.
-            value = float(text or 0.0)
-            self.obs.uvtaper(value, radius if value else 0.0)
-            self._uv_typed.difference_update(("value", "radius"))
-            self._uv_report("uvtaper")
-            return True
-
-        return self._run("uvtaper", go, data_changed=False)
-
-    def _uv_report(self, what):
-        print_uv_report(self.obs, what)
+    def run_mapsize(self):
+        """Make the maps of the Map size card's pixels and cell size (empty: chosen from the data), and re-image."""
+        return self._run("mapsize", commands.mapsize, self.obs, **self._fields("npix", "cell"))
 
     def run_smartflag(self):
-        """Run `smartflag` over all the data, testing the phases if "Test phases" is ticked, with the antenna sigma typed (empty: 5)."""
-        if self.obs is None:
-            self._ensure_tee()
-            print("smartflag: no data loaded")
-            return None
-        use_phases = self.smart_phase_check.isChecked()
-        text = self.smart_sigma_edit.text().strip()
-
-        def go():
-            # Read inside the run, so a typo is reported rather than raised.
-            antenna_sigma = float(text) if text else 5.0
-            return self.obs.smartflag(use_phases=use_phases, antenna_sigma=antenna_sigma, quiet=False)
-
-        return self._run("smartflag", go)
+        """Run `smartflag` over all the data, with what the Smart flag card says."""
+        return self._run("smartflag", commands.smartflag, self.obs, use_phases=self.smart_phase_check.isChecked(),
+                         antenna_sigma=self.smart_sigma_edit.text())
 
     def run_selfcal(self):
-        """Self-calibrate with what the Selfcal card says: phase and/or amplitude, at the solution interval typed (minutes as a bare number, or a string with a unit, or "scan"; empty for one solution per integration), and - with "Converge with modelfit", the default - alternating with `modelfit` until the fit converges (`selfcal(converge=True)`). That needs components with free parameters; a model of CLEAN components alone gets one selfcal round, with a note saying so."""
-        if not self._need_model("selfcal"):
-            return None
-        amp, phase = self.amp_check.isChecked(), self.phase_check.isChecked()
-        if not (amp or phase):
-            print("selfcal: tick phase, amplitude or both")
-            return None
-        solint = self.solint_edit.text().strip() or 0.0
-        converge = self.converge_check.isChecked()
-        if converge and not self.obs.nvariable:
-            print("selfcal: the model has no free parameters (CLEAN components only), so there is "
-                  "nothing for modelfit to converge; running one selfcal round")
-            converge = False
-        return self._run("selfcal", lambda: self.obs.selfcal(
-            amp=amp, phase=phase, solint=solint, converge=converge, quiet=False))
+        """Self-calibrate with what the Selfcal card says."""
+        return self._run("selfcal", commands.selfcal, self.obs, phase=self.phase_check.isChecked(),
+                         amp=self.amp_check.isChecked(), converge=self.converge_check.isChecked(),
+                         solint=self.solint_edit.text())
 
     def run_gscale(self):
-        """Run `gscale`, floating the flux scale if "Float scale" is ticked; with "Bayes" ticked, the Bayesian gscale (``gscale(bayes=True)``) over the source models ticked under it (floating the scale likewise)."""
-        bayes = self.bayes_check.isChecked()
-        what = "gscale (Bayes)" if bayes else "gscale"
-        if not self._need_model("gscale"):
-            return None
-        float_scale = self.float_check.isChecked()
-        if not bayes:
-            return self._run(what, lambda: self.obs.gscale(float_scale=float_scale, quiet=False))
-        models = [name for name, cb in self.model_checks.items() if cb.isChecked()]
-        if not models:
-            print("gscale: tick at least one source model for Bayes")
-            return None
-        return self._run(what, lambda: self.obs.gscale(
-            float_scale=float_scale, bayes=True, models=tuple(models), plot=False, quiet=False))
+        """Run `gscale` with what the Gscale card says; with "Bayes" ticked, the Bayesian one over the source models ticked under it."""
+        return self._run("gscale", commands.gscale, self.obs, float_scale=self.float_check.isChecked(),
+                         bayes=self.bayes_check.isChecked(),
+                         models=[name for name, cb in self.model_checks.items() if cb.isChecked()])
 
     def save_file(self, kind, path=None):
         """Save one product of the session (`kind` is a key of `SAVERS`). Without a `path` the platform's file dialog asks for one, and the file is written once it is chosen (None is returned then). Returns the path written, or None."""
         if self.obs is None:
             print("save: no data loaded")
             return None
-        label, title, filt, suffix, write = SAVERS[kind]
+        label, title, filt, *_ = SAVERS[kind]
         if path is None:
-            if callable(suffix):
-                suffix = suffix(self.obs)
-            base = os.path.splitext(self.obs.filename or "difmapy")[0]
             dlg = self._file_dialog(title, save=True, filters=(filt,))
             if self.obs.path:
                 dlg.setDirectory(os.path.dirname(os.path.normpath(os.fspath(self.obs.path))))
-            dlg.selectFile(base + suffix)
+            dlg.selectFile(commands.default_name(self.obs, kind))
             dlg.fileSelected.connect(lambda p: self.save_file(kind, p))
             dlg.open()
             return None
-
-        def go():
-            write(self.obs, path)
-            return True
-
-        if not self._run(f"save {label.lower()}", go):
-            return None
-        print(f"saved {label.lower()}: {path}")
-        return path
+        return self._run(f"save {label.lower()}", commands.save, self.obs, kind, path)
 
     # ---- keeping the panels in step ------------------------------------
 
-    def _reload(self, plot):
-        try:
-            plot.reload()
-        except Exception as exc:
-            print(f"dashboard: could not reload {plot.windowTitle()}: {exc}")
-
-    def _changed_in(self, plot):
+    def _changed_in(self, _plot):
         """An embedded plot changed the data or the model: bring the others up to date."""
-        self.sync(source=plot)
+        self.sync()
 
-    def sync(self, source=None):
-        """Reload every panel on show except `source`; the plots in hidden tabs are reloaded when next shown."""
+    def sync(self, force=False):
+        """Reload the plots on show that are out of date (with `force`, all of them); those in hidden tabs when next shown."""
         for panel in self.panels:
-            panel.sync(source)
+            panel.sync(force)
+
+    def follow(self):
+        """Catch up with whatever was done here, in the Python tab or at the prompt: another `obs`, or changes to the one there is."""
+        if self.console is not None and self.console.running:
+            return
+        from difmapy.observation import Observation
+
+        obs = (self.namespace or {}).get("obs")
+        if isinstance(obs, Observation) and obs is not self.obs:
+            self.show_observation(obs)
+        self.sync()
+        self._sync_fields()
 
     def reload(self):
         """Reload every plot (``r``, or the Reload all button)."""
-        self.sync()
+        self.sync(force=True)
 
     def plots(self) -> list:
         """The embedded plots built so far."""
@@ -756,6 +688,7 @@ class Dashboard(PlotWindow):
 
     def key_help(self):
         return [("r", "reload every panel"),
+                ("F11", "give the panel in use the whole window, or go back to all four (Esc)"),
                 ("", "click into a plot to use its own keys (h there lists them)")]
 
     def keyPressEvent(self, ev):
@@ -764,28 +697,21 @@ class Dashboard(PlotWindow):
             self.reload()
         elif key == "h":
             self.toggle_help()
+        elif ev.key() == QtCore.Qt.Key.Key_F11:
+            self.expand(None if self.expanded is not None else self._panel_in_use())
+        elif ev.key() == QtCore.Qt.Key.Key_Escape and self.expanded is not None:
+            self.expand(None)
         # Nothing else: a stray q or z typed on a button must not close
         # the dashboard or move a plot it was not aimed at.
 
     def closeEvent(self, ev):
-        self._tee_timer.stop()
-        _restore_stdout(self._tee)
+        self._timer.stop()
+        _stop_listening(self._listener)
+        if self.console is not None:
+            self.console.shell.close()
         for plot in self.plots():
             plot.on_change = None
         super().closeEvent(ev)
-
-
-def print_uv_report(obs, what):
-    """Re-image `obs` and print the beam that its UV range and taper now give (after `uvrange` or `uvtaper`, named by `what`)."""
-    from difmapy.units import format_uvdist
-
-    obs.invert(verbose=False)
-    bmaj, bmin, bpa = obs.estimated_beam
-    hi = f"{format_uvdist(obs._uvmax)} M-lambda" if obs._uvmax else "no limit"
-    taper = (f"taper {obs._gauval:g} at {format_uvdist(obs._gaurad)} M-lambda"
-             if 0.0 < obs._gauval < 1.0 and obs._gaurad > 0.0 else "no taper")
-    print(f"{what}: uv range {format_uvdist(obs._uvmin)} M-lambda to {hi}, {taper}; "
-          f"beam {bmaj:.4g} x {bmin:.4g} mas at {bpa:.4g} deg")
 
 
 def _is_ms(path) -> bool:
@@ -802,8 +728,6 @@ def _section(text):
 
 def _card():
     """A rounded card, and the layout to fill it with."""
-    from difmapy.plots import style
-
     frame = QtWidgets.QFrame()
     frame.setObjectName("card")
     style.add_shadow(frame)
@@ -816,8 +740,6 @@ def _card():
 def _action_card(name, slot):
     """A card headed by the button that runs `slot`; the options go under it. Returns (card, layout, button)."""
     frame, lay = _card()
-    from difmapy.plots import style
-
     button = QtWidgets.QPushButton(name)
     button.setObjectName("action")
     if style.native_controls():
@@ -841,46 +763,16 @@ def _labelled(text, widget):
     return box
 
 
-def _restore_stdout(tee):
-    """Take `tee` off ``sys.stdout``, if it is still on top."""
-    if tee is not None and sys.stdout is tee:
-        sys.stdout = tee._original
+def _stop_listening(listener, *_):
+    """Take the output tab's `listener` off ``sys.stdout``, and give that back if nobody else is listening."""
+    tee = sys.stdout
+    if isinstance(tee, Tee) and listener in tee.listeners:
+        tee.listeners.remove(listener)
+        if not tee.listeners:
+            sys.stdout = tee.original
 
 
-def _native_suffix(casa, aips):
-    """A default suffix that depends on the data's native table format."""
-    return lambda obs: casa if obs.caltable_formats()[0] == "casa" else aips
-
-
-def _save_session(obs, path):
-    root, ext = os.path.splitext(path)
-    obs.save(root if ext.lower() in (".uvf", ".fits", ".ms") else path)
-
-
-#: What the output tab's buttons save: kind -> (button label, dialog title, file filter, default suffix (or a function of the observation giving it), writer(obs, path)).
-SAVERS = {
-    "clean": ("Restored map", "Save the restored (CLEAN) map", "FITS (*.fits)", ".clean.fits",
-              lambda obs, p: obs.wmap(p)),
-    "dirty": ("Dirty map", "Save the residual (dirty) map", "FITS (*.fits)", ".dirty.fits",
-              lambda obs, p: obs.wdmap(p)),
-    "beam": ("Dirty beam", "Save the dirty beam", "FITS (*.fits)", ".beam.fits",
-             lambda obs, p: obs.wbeam(p)),
-    "model": ("Model", "Save the model", "difmap model (*.mod)", ".mod",
-              lambda obs, p: obs.wmodel(p)),
-    "uvfits": ("Visibilities", "Save the calibrated visibilities", "UVFITS (*.uvf *.uvfits)", ".uvf",
-               lambda obs, p: obs.wobs(p)),
-    "caltable": ("Calibration table", "Save the calibration table", "All files (*)",
-                 _native_suffix(".G", ".TASAV.FITS"), lambda obs, p: obs.savecaltable(p)),
-    "flags": ("Flags", "Save the flags added in the session", "All files (*)",
-              _native_suffix(".flagcmd", ".FG.TASAV.FITS"), lambda obs, p: obs.wflags(p)),
-    "corrections": ("Gain corrections", "Save the amplitude corrections per station and IF", "JSON (*.json)",
-                    ".corrections.json", lambda obs, p: obs.wcorrections(p)),
-    "session": ("Whole session", "Save the whole session (prefix)", "All files (*)", "",
-                _save_session),
-}
-
-
-def dashboard(obs=None, block=None, on_load=None):
+def dashboard(obs=None, block=None, on_load=None, namespace=None):
     """Open the dashboard: every view of a session in one window, kept in step, with controls to load a file and calibrate it (see the module docstring and `Observation.dashboard`).
 
     Parameters
@@ -890,13 +782,15 @@ def dashboard(obs=None, block=None, on_load=None):
     block : bool | None, default None
         Wait until the window is closed. ``None`` blocks only when nothing else runs the Qt event loop: a plain script blocks, an IPython or Jupyter session does not.
     on_load : callable | None, default None
-        Called with every observation loaded from the Main tab (the ``difmapy`` prompt uses it to make that observation its `obs`).
+        Called with every observation the dashboard takes over: one loaded in it, or a new `obs` in its Python tab.
+    namespace : dict | None, default None
+        The names the Python tab works on, `obs` among them (the ``difmapy`` prompt gives its own); ``None``: `obs` and difmap's commands, bound to it.
 
     Returns
     -------
     Dashboard
         The dashboard window; its `obs` is the observation shown.
     """
-    p = Dashboard(obs, on_load=on_load)
+    p = Dashboard(obs, on_load=on_load, namespace=namespace)
     run_if_needed(p, block)
     return p

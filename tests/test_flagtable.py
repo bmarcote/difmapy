@@ -8,7 +8,7 @@ import pytest
 from astropy.io import fits
 
 import difmapy
-from conftest import NANT, NCHAN, NIF, REF_JD
+from conftest import NCHAN, NIF, REF_JD
 
 
 @pytest.fixture()

@@ -172,7 +172,7 @@ def ensure_app(plugin=False):
         # app the platform style goes back, for its native (Liquid Glass)
         # controls.
         if style.native_controls() and app.platformName() == "cocoa" \
-                and "macos" in [k.lower() for k in QtWidgets.QStyleFactory.keys()]:
+                and "macos" in [k.lower() for k in QtWidgets.QStyleFactory]:
             app.setStyle("macos")
         # The base style, by name: once a style sheet is installed,
         # app.style() is Qt's sheet wrapper and has none.
@@ -384,7 +384,7 @@ class SelectViewBox(pg.ViewBox):
             self._sel_rect.setPen(pg.mkPen(color, style=QtCore.Qt.PenStyle.DashLine))
             self.addItem(self._sel_rect, ignoreBounds=True)
         if self._sel_origin is None:
-            return
+            return None
         x0, y0 = self._sel_origin
         x1, y1 = pos.x(), pos.y()
         if self._sel_rect is not None:
@@ -419,7 +419,8 @@ def run_if_needed(widget, block):
     if _qt_is_guest():
         return
     if block is None:
-        block = not _hook_qt_loop()
+        # Asked for from inside the event loop (the dashboard's Python tab), or in a shell that runs one.
+        block = QtCore.QThread.currentThread().loopLevel() == 0 and not _hook_qt_loop()
     if block:
         pg.exec()
 
@@ -583,7 +584,7 @@ class PlotWindow(QtWidgets.QMainWindow):
     DEFAULT_SIZE = (1150, 800)
 
     def __init_subclass__(cls, **kwargs):
-        """Count redraws: every `refresh()` a plot class defines bumps `_revision`, which is how the notebook display knows whether a plot has changed since it was shown."""
+        """Count redraws: every `refresh()` a plot class defines bumps `_revision`, which is how the notebook display knows whether a plot has changed since it was shown. It also notes what was drawn, for `outdated`."""
         super().__init_subclass__(**kwargs)
         fn = cls.__dict__.get("refresh")
         if fn is None or getattr(fn, "_counts_revisions", False):
@@ -592,7 +593,10 @@ class PlotWindow(QtWidgets.QMainWindow):
         @functools.wraps(fn)
         def refresh(self, *args, **kw):
             self._revision = getattr(self, "_revision", 0) + 1
-            return fn(self, *args, **kw)
+            try:
+                return fn(self, *args, **kw)
+            finally:
+                self._drawn = self._state()
 
         refresh._counts_revisions = True
         cls.refresh = refresh
@@ -695,11 +699,11 @@ class PlotWindow(QtWidgets.QMainWindow):
 
         Phase panels come back to +-180 rather than to the spread of whatever is displayed, which is their default view.
         """
-        return None
+        return
 
     def default_x_range(self, vb):
         """The x range ``u`` restores on view box `vb` (one that owns its x axis), or None for the extent of the data on that axis."""
-        return None
+        return
 
     def reset_ranges(self, axis="both") -> int:
         """Put the axis ranges back to their defaults, on every panel.
@@ -746,6 +750,18 @@ class PlotWindow(QtWidgets.QMainWindow):
         refresh = getattr(self, "refresh", None)
         if callable(refresh):
             refresh()
+
+    #: `_state` when the plot was last drawn.
+    _drawn = None
+
+    def _state(self):
+        """What the plot is drawn from, as a value to compare: here, the data and the model."""
+        obs = getattr(self, "obs", None)
+        return None if obs is None else obs._core.revision
+
+    def outdated(self) -> bool:
+        """True if what the plot shows has changed since it was drawn, here or anywhere else."""
+        return self._state() != self._drawn
 
     def _changed(self):
         """Tell whoever is listening (`on_change`) that the data or the model changed here."""
@@ -1109,7 +1125,7 @@ class FlagPlotBase(PlotWindow):
 
     def _model(self, d, key):
         """Model values for panel `key`, or None if there is no model."""
-        return None
+        return
 
     def refresh(self):
         self._data = self._collect()

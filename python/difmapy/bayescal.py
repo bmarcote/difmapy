@@ -78,7 +78,7 @@ class ModelSpec:
     n: int      # CLEAN iterations per round, or number of components
 
     @classmethod
-    def parse(cls, spec) -> "ModelSpec":
+    def parse(cls, spec) -> ModelSpec:
         if isinstance(spec, ModelSpec):
             return spec
         key = str(spec).strip().lower().replace(" ", "").replace("_", "")

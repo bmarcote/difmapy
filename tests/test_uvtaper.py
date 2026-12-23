@@ -165,24 +165,24 @@ def test_dashboard_uv_rows(obs):
     from difmapy.plots.dashboard import Dashboard
 
     d = Dashboard(obs)
-    d.uv_edits["uvmin"].setText("1")
-    d.uv_edits["uvmax"].setText("30")
+    d.field_edits["uvmin"].setText("1")
+    d.field_edits["uvmax"].setText("30")
     d.uvrange_button.click()
     assert (obs._uvmin, obs._uvmax) == (1e6, 3e7)
-    d.uv_edits["value"].setText("0.5")
-    d.uv_edits["radius"].setText("10")
+    d.field_edits["value"].setText("0.5")
+    d.field_edits["radius"].setText("10")
     d.uvtaper_button.click()
     assert (obs._gauval, obs._gaurad) == (0.5, 1e7)
     mp = d.map_panel.current_plot()
     assert mp.uv_edits == {}                         # set in the Main tab only
     assert "taper 0.5 at 10" in d.output.toPlainText()
-    d.uv_edits["value"].setText("x")
+    d.field_edits["value"].setText("x")
     assert d.run_uvtaper() is None                  # a typo is reported, not raised
     assert "uvtaper" in d.output.toPlainText()
     obs.uvtaper()                                   # from the prompt ...
-    d._sync_uv_fields()
-    assert d.uv_edits["value"].text() == "0.5"      # ... shows in the dashboard, with the default value offered
-    assert d.uv_edits["radius"].text() == ""
+    d._sync_fields()
+    assert d.field_edits["value"].text() == "0.5"      # ... shows in the dashboard, with the default value offered
+    assert d.field_edits["radius"].text() == ""
     d.close()
 
 
@@ -191,18 +191,18 @@ def test_dashboard_keeps_typed_uv_fields_until_applied(obs):
     from difmapy.plots.dashboard import Dashboard
 
     d = Dashboard(obs)
-    d.uv_edits["radius"].textEdited.emit("12")       # what typing does (setText does not emit textEdited)
-    d.uv_edits["radius"].setText("12")
-    d.uv_edits["uvmax"].textEdited.emit("40")
-    d.uv_edits["uvmax"].setText("40")
-    d._sync_uv_fields()
-    assert d.uv_edits["radius"].text() == "12" and d.uv_edits["uvmax"].text() == "40"
+    d.field_edits["radius"].textEdited.emit("12")       # what typing does (setText does not emit textEdited)
+    d.field_edits["radius"].setText("12")
+    d.field_edits["uvmax"].textEdited.emit("40")
+    d.field_edits["uvmax"].setText("40")
+    d._sync_fields()
+    assert d.field_edits["radius"].text() == "12" and d.field_edits["uvmax"].text() == "40"
     d.uvtaper_button.click()
     assert (obs._gauval, obs._gaurad) == (0.5, 1.2e7)
     assert obs._uvmax == 0.0                         # the UV range card was not applied ...
-    d._sync_uv_fields()
-    assert d.uv_edits["uvmax"].text() == "40"        # ... so its typed value stays
+    d._sync_fields()
+    assert d.field_edits["uvmax"].text() == "40"        # ... so its typed value stays
     obs.uvtaper(0.3, 5)
-    d._sync_uv_fields()
-    assert d.uv_edits["value"].text() == "0.3"       # an applied card follows the observation again
+    d._sync_fields()
+    assert d.field_edits["value"].text() == "0.3"       # an applied card follows the observation again
     d.close()

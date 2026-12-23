@@ -23,6 +23,7 @@ import sys
 
 import numpy as np
 
+from difmapy import _core
 from difmapy._core import CoreObservation
 from difmapy.report import write_json
 from difmapy.units import (format_dec, format_flux, format_interval, format_ra, format_uvdist,
@@ -155,6 +156,10 @@ class Observation:
     Queries whose whole purpose is their value (``imstat``, ``mapinfo``, ``scans``, ``spectrum``, ...) always return it, and plot commands always return their window.
     """
 
+    #: The imaging setup: what a map depends on besides the data and the model.
+    _IMAGING = ("_nx", "_ny", "_xinc", "_yinc", "_mapsize_set", "_binwid", "_errpow", "_dorad", "_robust",
+                "_gauval", "_gaurad", "_uvmin", "_uvmax", "_uvzero")
+
     def __init__(self, core: CoreObservation):
         self._core = core
         # Imaging state (difmap mapsize/uvweight/uvtaper/uvrange/uvzero).
@@ -175,6 +180,8 @@ class Observation:
         self._invert_result = None
         self._restored = None
         self._restore_beam = None
+        #: Counts the maps made (`invert`, `restore`).
+        self._images = 0
         #: station name -> (rows, pre-ignore FLAG snapshot of those rows)
         self._ignored: dict[str, tuple] = {}
         #: Self-cal solutions flagged by hand (`flag_solutions`, corplot):
@@ -203,7 +210,7 @@ class Observation:
     @classmethod
     def from_uvfits(cls, path, wtscale=1.0, stokes="I", channels=None,
                     timeavg=None, freqavg=None, scatter=False,
-                    average=None) -> "Observation":
+                    average=None) -> Observation:
         """Load a random-groups UVFITS file (single source).
 
         Parameters
@@ -241,7 +248,7 @@ class Observation:
     @classmethod
     def from_ms(cls, path, stokes="I", channels=None, timeavg=None,
                 freqavg=None, scatter=False, average=None, wtscale=1.0,
-                field=None, data_column="DATA") -> "Observation":
+                field=None, data_column="DATA") -> Observation:
         """Load a CASA Measurement Set (single field; needs casatools).
 
         Parameters
@@ -462,11 +469,20 @@ class Observation:
         -------
         Observation | None
             This observation, with ``quiet=False``.
+
+        Raises
+        ------
+        ValueError
+            If the size is not a multiple of four, or below 32, or the pixel size is not positive.
         """
-        self._nx = int(nx)
-        self._ny = int(ny) if ny else int(nx)
-        self._xinc = float(cell) * MAS
-        self._yinc = float(ycell) * MAS if ycell else self._xinc
+        nx, ny = int(nx), int(ny or nx)
+        cell, ycell = float(cell), float(ycell or cell)
+        if min(nx, ny) < 32 or nx % 4 or ny % 4:
+            raise ValueError(f"the map size must be a multiple of 4 and at least 32 pixels, not {nx}x{ny}")
+        if not (0.0 < cell < np.inf and 0.0 < ycell < np.inf):
+            raise ValueError(f"the pixel size must be positive, not {cell:g} x {ycell:g} mas")
+        self._nx, self._ny = nx, ny
+        self._xinc, self._yinc = cell * MAS, ycell * MAS
         self._mapsize_set = True
         self._dirty()
         return self._done(self, quiet)
@@ -690,7 +706,7 @@ class Observation:
         Returns
         -------
         dict | None
-            With ``quiet=False``: the estimated beam (`e_bmaj`, `e_bmin` in radians, `e_bpa` in radians), the expected thermal `noise` in Jy/beam and the number of visibilities used (`nused`).
+            With ``quiet=False``: the estimated beam (`e_bmaj`, `e_bmin` in radians, `e_bpa` in radians), the expected thermal `noise` in Jy/beam, the number of visibilities used (`nused`) and of those left out because the pixels are too large for their UV distance (`nbeyond`).
         """
         try:
             res = self._core.invert(
@@ -721,13 +737,22 @@ class Observation:
             raise
         self._invert_result = dict(res)
         self._restored = None
+        self._images += 1
         if verbose:
             r = self._invert_result
             print(f"invert: {r['nused']} visibilities gridded on {self._nx}x{self._ny} "
                   f"pixels of {self._xinc / MAS:.4g} mas; estimated beam "
                   f"{r['e_bmaj'] / MAS:.4g} x {r['e_bmin'] / MAS:.4g} mas at "
                   f"{r['e_bpa'] / DEG:.4g} deg, expected noise {r['noise']:.4g} Jy/beam")
+            self._warn_beyond("invert")
         return self._done(self._invert_result, quiet, outfile)
+
+    def _warn_beyond(self, what):
+        """Say so if the last `invert` had to leave data out for the size of the pixels."""
+        r = self._invert_result
+        if r["nbeyond"]:
+            print(f"{what}: {r['nbeyond']} visibilities ({r['nbeyond'] / (r['nused'] + r['nbeyond']):.1%}), on the longest "
+                  f"baselines, are left out: {self._xinc / MAS:.4g} mas pixels are too large for them")
 
     def _ensure_map(self):
         if self._invert_result is None:
@@ -990,6 +1015,7 @@ class Observation:
         freqs = [f for f, u in zip(sel["if_freq"], sel["if_used"]) if u]
         freq = float(np.mean(freqs)) if freqs else 0.0
         self._restored = self._core.restore(bmaj, bmin, bpa, no_residual, do_smooth, freq)
+        self._images += 1
         self._restore_beam = (bmaj / MAS, bmin / MAS, bpa / DEG)
         if verbose:
             valid = self.valid(self._restored)
@@ -1033,33 +1059,12 @@ class Observation:
         dict
             `mean` and `rms` of the clipped (noise-only) pixels, `raw_rms` over all of them, the pixel count `npix` and how many the clipping rejected (`nclipped`). All in the image's units.
         """
-        img = self.valid() if image is None else np.asarray(image)
-        flat = np.asarray(img, dtype=np.float64).ravel()
-        flat = flat[np.isfinite(flat)]
-        if flat.size == 0:
-            nan = float("nan")
-            return self._report({"mean": nan, "rms": nan, "raw_rms": nan,
-                                 "npix": 0, "nclipped": 0}, outfile)
-        keep = np.ones(flat.shape, dtype=bool)
-        mean = float(flat.mean())
-        rms = float(flat.std())
-        for _ in range(int(niter)):
-            if rms <= 0.0:
-                break
-            new = np.abs(flat - mean) < nsigma * rms
-            if new.sum() < 16 or np.array_equal(new, keep):
-                keep = new
-                break
-            keep = new
-            mean = float(flat[keep].mean())
-            rms = float(flat[keep].std())
-        return self._report({
-            "mean": mean,
-            "rms": rms,
-            "raw_rms": float(flat.std()),
-            "npix": int(flat.size),
-            "nclipped": int((~keep).sum()),
-        }, outfile)
+        image = self.valid() if image is None else image
+        pixels = np.ascontiguousarray(image, dtype=np.float32).reshape(1, -1)
+        (_, raw_rms, npix), (mean, rms, kept) = _core.clipped_noise(pixels, float(nsigma), int(niter))
+        if npix == 0:
+            mean = rms = raw_rms = float("nan")
+        return self._report({"mean": mean, "rms": rms, "raw_rms": raw_rms, "npix": npix, "nclipped": npix - kept}, outfile)
 
     def moddif(self, uvmin=0.0, uvmax=0.0, outfile=None):
         """How well the model fits the data (a port of difmap's `moddif`, which is what its self-calibration reports before and after a solution). Only unflagged samples inside the UV range count.
@@ -2377,7 +2382,7 @@ class Observation:
         """
         if name is not None:
             if isinstance(name, str):
-                names = ([a for a in self.antennas]
+                names = (list(self.antennas)
                          if name.strip().lower() in self.ALL_ANTENNAS
                          else [name])
             else:
@@ -2662,14 +2667,8 @@ class Observation:
         # data; from here on, "new" flags are counted from this state.
         new._flags_at_load = np.array(core.flags(), copy=True)
         # Carry over the imaging setup and selection.
-        new._nx, new._ny = self._nx, self._ny
-        new._xinc, new._yinc = self._xinc, self._yinc
-        new._binwid, new._errpow, new._dorad = self._binwid, self._errpow, self._dorad
-        new._robust = self._robust
-        new._mapsize_set = self._mapsize_set
-        new._gauval, new._gaurad = self._gauval, self._gaurad
-        new._uvmin, new._uvmax = self._uvmin, self._uvmax
-        new._uvzero = self._uvzero
+        for name in self._IMAGING:
+            setattr(new, name, getattr(self, name))
         new.windows = list(self.windows)
         try:
             sel = self._core.selection()
@@ -2703,7 +2702,7 @@ class Observation:
             new["chan_map"] = np.where(cm >= 0, chans[np.maximum(cm, 0)], -1)
         core._ms_avg_origin = new
 
-    def copy(self) -> "Observation":
+    def copy(self) -> Observation:
         """An independent copy of this observation: data, flags, gains, model, selection, map and every imaging setting. Changing one never affects the other, which is what lets calibration experiments run side by side (see `gscale` with ``bayes=True``).
 
         Returns
@@ -3537,9 +3536,9 @@ class Observation:
                      block=block)
 
     def dashboard(self, block=None):
-        """Every view of the session in one window, kept in step: vplot, tplot and possm (top left, in tabs), radplot, projplot and corplot (top right), mapplot (bottom left), and the controls (bottom right).
+        """Every view of the session in one window, kept in step: vplot, tplot and possm (top left, in tabs), radplot, projplot and corplot (top right), mapplot (bottom left), and the controls and an interactive Python session (bottom right). The button at the right of a panel's tabs gives it the whole window, and gives the window back.
 
-        The plots are the usual interactive ones, with their keys and flagging; whatever changes the data or the model in one - a flag edit, a CLEAN, a fit - or from the controls reloads the others, as ``r`` would in each. The Main tab loads another file (with optional time and frequency averaging) and runs `selfcal` (phase and/or amplitude, at a solution interval), `gscale` (with or without a floating scale, and with Bayes ticked the Bayesian gscale over the source models ticked) and `smartflag`; the Output tab shows everything the session prints and has buttons to save the maps, the beam, the model, the visibilities, the calibration and flag tables, and the whole session. `difmapy.dashboard()` opens one with no data loaded.
+        The plots are the usual interactive ones, with their keys and flagging; whatever changes the data or the model in one - a flag edit, a CLEAN, a fit - or from the controls reloads the others, as ``r`` would in each. The Main tab loads another file (with optional time and frequency averaging) and runs `selfcal` (phase and/or amplitude, at a solution interval), `gscale` (with or without a floating scale, and with Bayes ticked the Bayesian gscale over the source models ticked) and `smartflag`, and sets the UV range, the taper and the size of the map and its pixels; the Output tab shows everything the session prints and has buttons to save the maps, the beam, the model, the visibilities, the calibration and flag tables, and the whole session; the Python tab is an IPython session on the observation shown, `obs`, with difmap's commands, and the plots follow what is typed there. `difmapy.dashboard()` opens one with no data loaded.
 
         Parameters
         ----------
@@ -4001,7 +4000,7 @@ class Observation:
         return self._done(files, quiet)
 
     @classmethod
-    def get(cls, prefix) -> "Observation":
+    def get(cls, prefix) -> Observation:
         """Restore a session written by `save()` (difmap `get`): the UV data, selection, imaging parameters, shift, model and CLEAN windows.
 
         Parameters

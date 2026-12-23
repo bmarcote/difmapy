@@ -10,6 +10,9 @@ obs.estimated_resolution()      # lambda / B_max, in mas
 
 The number of pixels must be a multiple of four. Powers of two (or
 products of small primes) are the fastest, but are no longer required.
+Keep a few pixels across the beam. Pixels larger than half the resolution
+of the longest baselines leave those out of the image; `invert` and the
+dashboard's **Map size** say how many visibilities that is.
 
 !!! warning "Only the inner quarter of a map is valid"
 

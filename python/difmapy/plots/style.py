@@ -66,8 +66,11 @@ def font_family() -> str:
 def palette(dark=None) -> dict:
     """The colours of the design, by role, for the light or dark appearance."""
     dark = is_dark() if dark is None else bool(dark)
+    # The web style's console is dark in either appearance; the native one is not.
+    prompt = ("#6aa1ff" if dark else "#2563eb") if native_controls() else "#8ab4ff"
     if dark:
         return dict(
+            prompt=prompt,
             window="#0f1115", surface="#171a21", raised="#1d212a", text="#e6e8ee", muted="#9aa3b2",
             faint="#6b7383", border="#2a2f3a", field="#12151b", field_border="#323846",
             accent="#4c8dff", accent_hover="#6aa1ff", accent_pressed="#3b78e7", accent_text="#ffffff",
@@ -75,7 +78,7 @@ def palette(dark=None) -> dict:
             selection="#2d4f8f", shadow=QtGui.QColor(0, 0, 0, 120),
         )
     return dict(
-        window="#f4f6f9", surface="#ffffff", raised="#ffffff", text="#111827", muted="#6b7280",
+        prompt=prompt, window="#f4f6f9", surface="#ffffff", raised="#ffffff", text="#111827", muted="#6b7280",
         faint="#9ca3af", border="#e5e7eb", field="#ffffff", field_border="#d1d5db",
         accent="#2563eb", accent_hover="#1d4ed8", accent_pressed="#1e40af", accent_text="#ffffff",
         hover="#f3f4f6", pressed="#e5e7eb", console="#0f172a", console_text="#e2e8f0",
@@ -94,6 +97,12 @@ def _assets(c) -> dict:
         "down": f'<svg xmlns="http://www.w3.org/2000/svg" width="12" height="12" viewBox="0 0 12 12">'
                 f'<path d="M3 4.5l3 3 3-3" fill="none" stroke="{c["muted"]}" stroke-width="1.6" '
                 f'stroke-linecap="round" stroke-linejoin="round"/></svg>',
+        "expand": f'<svg xmlns="http://www.w3.org/2000/svg" width="16" height="16" viewBox="0 0 16 16">'
+                  f'<path d="M9.5 6.5L13.5 2.5M10 2.5h3.5V6M6.5 9.5L2.5 13.5M6 13.5H2.5V10" fill="none" '
+                  f'stroke="{c["muted"]}" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"/></svg>',
+        "shrink": f'<svg xmlns="http://www.w3.org/2000/svg" width="16" height="16" viewBox="0 0 16 16">'
+                  f'<path d="M13.5 2.5L9.5 6.5M13 6.5H9.5V3M2.5 13.5L6.5 9.5M3 9.5h3.5V13" fill="none" '
+                  f'stroke="{c["accent"]}" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"/></svg>',
     }
     out = {}
     for name, svg in svgs.items():
@@ -127,10 +136,18 @@ def stylesheet(dark=None, native=None, glass=False) -> str:
         dark_ = is_dark() if dark is None else dark
         c = dict(c, window="transparent",
                  surface="rgba(44,44,48,0.62)" if dark_ else "rgba(255,255,255,0.66)")
+    a = _assets(c)
+    # The button that gives a panel the whole window.
+    expand = f"""
+    QToolButton#expand {{ border: none; border-radius: 6px; padding: 4px; margin: 3px 6px 3px 3px;
+                         image: url("{a['expand']}"); width: 16px; height: 16px; }}
+    QToolButton#expand:hover {{ background: {c['hover']}; }}
+    QToolButton#expand:checked {{ image: url("{a['shrink']}"); }}
+    """
     if native:
-        return _native_containers(c, dark=is_dark() if dark is None else bool(dark))
+        return expand + _native_containers(c, dark=is_dark() if dark is None else bool(dark))
     # The containers of the web style.
-    css = f"""
+    css = expand + f"""
     QWidget#controlsPage, QScrollArea#controlsScroll,
     QScrollArea#controlsScroll > QWidget > QWidget {{ background: {c['window']}; }}
     QFrame#card {{
@@ -147,16 +164,17 @@ def stylesheet(dark=None, native=None, glass=False) -> str:
     QLabel#hint {{ color: {c['muted']}; background: transparent; font-size: 12px; }}
     QLabel#footer {{ color: {c['muted']}; background: transparent; border-top: 1px solid {c['border']};
                     padding: 3px 6px; font-size: 10px; }}
-    QPlainTextEdit#output {{
+    QPlainTextEdit#output, QTextEdit#console {{
         background: {c['console']}; color: {c['console_text']};
         border: 1px solid {c['border']}; border-radius: 12px; padding: 10px;
         selection-background-color: {c['selection']};
     }}
     """
-    a = _assets(c)
     font = font_family()
+    fixed = QtGui.QFontDatabase.systemFont(QtGui.QFontDatabase.SystemFont.FixedFont).family()
     css += f"""
     QWidget {{ font-family: "{font}"; font-size: 13px; color: {c['text']}; }}
+    QPlainTextEdit#output, QTextEdit#console {{ font-family: "{fixed}"; }}
     QMainWindow, QDialog, QMessageBox, QTabWidget, QStackedWidget {{ background: {c['window']}; }}
     QToolTip {{
         background: {c['raised']}; color: {c['text']};

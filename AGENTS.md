@@ -62,7 +62,8 @@ is gitignored) and published to GitHub Pages by
   (`savefig` on the plot windows, `BayesGainResult.plot`). Regenerate
   them when a plot's look changes.
 - To look at the built site without a browser: serve `site/` and grab
-  pages with PySide6's `QWebEngineView` under
+  pages with the `QWebEngineView` of `PySide6-Addons` (difmapy itself
+  only installs `PySide6-Essentials`) under
   `QT_QPA_PLATFORM=offscreen` and
   `QTWEBENGINE_CHROMIUM_FLAGS="--disable-gpu --disable-gpu-compositing"`
   (without those flags the capture is blank).
@@ -391,7 +392,29 @@ edit.rs; obshift.c/resoff.c → geom.rs; clphs.c → closure.rs.
   and dark follow `styleHints().colorSchemeChanged` (connected once in
   `apply`) - not a palette-change event handler, which re-fires on the
   palette the sheet itself sets.
-- **Printing must never fail a computation.** The dashboard's stdout tee
+- **Both graphical interfaces run `difmapy/commands.py`** (2026-12-23):
+  the fields as text in, `UserError` for a refusal, the method, and what
+  it prints; also `SAVERS`, `fields()` (the imaging setup as text) and
+  the `Tee`. A new control goes there first, then into the dashboard's
+  Main tab and the SwiftUI inspector (`macapp.OBS_COMMANDS`).
+- **Plots know when they are out of date**: `PlotWindow.outdated()`
+  compares `_state()` - the core's `revision`, which every binding that
+  changes the data or the model bumps (`CoreObservation::changed`); for
+  the map also `Observation._IMAGING`, the windows and `_images` - with
+  what was drawn. The dashboard reloads those (`sync`) after every
+  action, every cell of the Python tab, and twice a second, which is how
+  it follows the prompt. A new `&mut self` binding must bump `revision`;
+  something new a plot depends on goes into its `_state()`. Do not go
+  back to lists of which command reloads which panel.
+- **The Python tab** uses the running IPython when the dashboard was
+  opened with that shell's own namespace (the `difmapy` prompt), else an
+  `InteractiveShell` of its own on `cli.make_namespace`. While a cell
+  runs `get_ipython()` must find it (`_hosted`): `__IPYTHON__` is set
+  then, and astropy, imported for the first time in a cell, dies on
+  None. It is not left registered, or IPython could not be started
+  later. `run_if_needed` never enters `exec()` inside a running event
+  loop, or a plot command would keep its cell from ending.
+- **Printing must never fail a computation.** The stdout tee
   writes to the Output tab first and escapes what the real stream cannot
   encode: an ASCII stdout (app from Finder; the isolated embedded Python
   had no UTF-8 mode until the app's bridge set it) made a modelfit report's
@@ -426,8 +449,8 @@ edit.rs; obshift.c/resoff.c → geom.rs; clphs.c → closure.rs.
   NSTextView output, bottom right, as the user asked -
   NSOpenPanel/NSSavePanel, Settings) plus `pybridge.c`, which embeds Python (isolated config,
   UTF-8 mode, unbuffered stdio) and exposes `dpy_call(name, json)` ->
-  `difmapy.macapp.dispatch`. Only the plots stay Qt, hosted in the
-  panes. Load-bearing details:
+  `difmapy.macapp.dispatch`. Only the plots and the Python session stay
+  Qt, hosted in the panes. Load-bearing details:
   - Qt is a **guest**: `ensure_app(plugin=True)` sets
     `AA_PluginApplication` (Qt leaves the menu bar and the app delegate
     alone; its events arrive through the app's run loop, no `exec()`)
@@ -477,6 +500,24 @@ edit.rs; obshift.c/resoff.c → geom.rs; clphs.c → closure.rs.
     never touch Qt; `dispatch` refuses any other command off the main
     thread. The app brackets each with `begin` (plots disabled) and
     `finish` (new observation adopted, plots reloaded, state returned).
+  - The Python session (`plots/console.py`, pane name `"python"`) is
+    hosted exactly like the plots: one implementation for both
+    interfaces, with the keys, history and completion the tests can
+    type into. It runs cells on the **main thread**, not the worker:
+    a cell may make plots (matplotlib too), which Qt allows nowhere
+    else. The price is a window that waits, and no way to stop a cell
+    (`processEvents` excludes user input there, or a click on a
+    SwiftUI button would start a command inside the cell).
+  - **One pane in the whole window**: `Session.expandedPane`; the four
+    panes stay in place (invisible) under a second view of that pane,
+    so the split sizes survive. A pane then has two `QtContainerView`s
+    and one Qt view: the `active` one has it. SwiftUI does not say in
+    which order it updates them, so `detach` lets go only of a view
+    that is still its own (`superview === self`) - otherwise the plots
+    would be hidden again right after the other container took them.
+  - Without a Mac, `swiftc -typecheck` on Linux with stand-in modules
+    for AppKit and SwiftUI (only the declarations used) catches typing
+    errors; it says nothing about behaviour.
   - Python talks back through a C function pointer handed to
     `macapp.connect`: `output` (a tee of stdout and stderr) and
     `changed` (a hosted plot edited the data); Swift hops to the main
@@ -589,9 +630,11 @@ averaged data can still export tables.
   copy with `uncalib` + `clroff`), `CORRECTED_DATA` the calibrated.
   Rows with no data in any IF are not written, so the reloaded MS can
   have fewer rows than the session.
-- `uvaver`/`chanaver` leave `_avg_row_map`/`_avg_chan_map` on the new
-  core and `Observation._trace_averaging` composes them into
-  `_ms_avg_origin`. `save_flags` uses it to OR a flagged averaged
+- The averages are made in the core (`difmap-core/src/average.rs`,
+  2026-12-23), row by row as they are calibrated, with no temporary the
+  size of the data. `CoreObservation.uvaver`/`chanaver` return the new
+  core and where each row or channel went, which
+  `Observation._trace_averaging` composes into `_ms_avg_origin`. `save_flags` uses it to OR a flagged averaged
   sample onto every MS sample behind it. It never unflags: an average
   cannot say which inputs were good.
 - `save()` also writes the caltable (native format, once any gain is
@@ -779,8 +822,8 @@ traced every residual amplitude problem of the calibrated calibrators to its cau
 ## Smart outlier flagging (`outliers.py`, `smartflag.py`, 2026-11-11)
 
 - `outliers.find_outliers(VisGrid, OutlierSettings)` is shared with vlbipy (`vlbipy flag smart-outliers`,
-  `solvers/smart_outliers.py`, which bins the MS into the grid). Pure numpy, optional numba kernels
-  (`$DIFMAPY_NUMBA=0` turns them off; the numpy path gives identical flags, `test_outliers.py`).
+  `solvers/smart_outliers.py`, which bins the MS into the grid). numpy, with the medians in the core (`difmap-core/src/medians.rs`; they were
+  optional numba kernels beside a numpy version until 2026-12-23, with identical flags).
 - Model per series (baseline x IF x channel block x hand): a bin against the median of linear estimators from the
   other bins of its scan (amplitude from their plain median, so slews stand out, phase from the drift); a scan
   level against a robust local-linear trend of the *other* scans (tricube, `trend_minutes`, leverage-normalised).

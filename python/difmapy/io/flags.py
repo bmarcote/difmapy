@@ -91,7 +91,7 @@ def flag_entries(obs) -> dict:
         # No record of the flags at load: everything flagged that holds
         # data.
         new = now & (np.asarray(core.calibrated_cube()[1]) != 0)
-    nif, npol = core.nif, core.npol
+    nif = core.nif
     out = {"rows": [], "nif": nif, "nsamples": int(new.sum())}
     if not out["nsamples"]:
         return out

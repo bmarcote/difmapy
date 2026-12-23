@@ -13,7 +13,7 @@ pg = pytest.importorskip("pyqtgraph")
 
 import difmapy
 from difmapy.plots.dashboard import Dashboard
-from difmapy.plots.diagnostics import CorPlot, PossmPlot, TPlot
+from difmapy.plots.diagnostics import PossmPlot, TPlot
 from difmapy.plots.mapplot import MapPlot
 from difmapy.plots.points import RadPlot, VPlot
 
@@ -34,11 +34,11 @@ def dash(obs):
 
 def test_panels_hold_the_plots_in_tabs(dash):
     """vplot/tplot/possm top left, radplot/projplot/corplot top right,
-    mapplot bottom left, Main/Output bottom right; each plot is built
+    mapplot bottom left, Main/Output/Python bottom right; each plot is built
     when its tab is first shown, and embedded rather than a window."""
     assert [dash.time_panel.tabText(i) for i in range(3)] == ["vplot", "tplot", "possm"]
     assert [dash.uv_panel.tabText(i) for i in range(3)] == ["radplot", "projplot", "corplot"]
-    assert [dash.tabs.tabText(i) for i in range(2)] == ["Main", "Output"]
+    assert [dash.tabs.tabText(i) for i in range(3)] == ["Main", "Output", "Python"]
     built = dash.plots()
     assert [type(p) for p in built] == [VPlot, RadPlot, MapPlot]
     for p in built:
@@ -78,7 +78,7 @@ def test_a_flag_edit_reloads_the_other_panels(dash, obs):
     assert radplot._revision > revs[id(radplot)]
     assert mapplot._revision > revs[id(mapplot)]
     assert tplot._revision == revs[id(tplot)]    # hidden: not yet
-    assert 1 in dash.time_panel.stale
+    assert tplot.outdated() and not radplot.outdated()
     dash.time_panel.setCurrentIndex(1)
     assert tplot._revision > revs[id(tplot)]
 
@@ -174,7 +174,7 @@ def test_cli_dashboard_rebinds_the_session(uvfits_file, scanned_uvfits_file):
     from difmapy import cli
 
     ns = cli.make_namespace(difmapy.load(uvfits_file))
-    d = ns["dashboard"]()
+    d = ns["dashboard"](block=False)
     assert d.obs is ns["obs"]
     new = d.load(scanned_uvfits_file[0])
     assert ns["obs"] is new
@@ -209,10 +209,10 @@ def test_controls_are_cards_and_output_has_a_save_heading(dash):
     from pyqtgraph.Qt import QtWidgets
 
     cards = dash.tabs.findChildren(QtWidgets.QFrame, "card")
-    # data, selfcal, gscale (Bayes in it), smart flag, uv range, taper, and the save buttons
-    assert len(cards) == 7
+    # data, selfcal, gscale (Bayes in it), smart flag, uv range, taper, map size, and the save buttons
+    assert len(cards) == 8
     for button in (dash.selfcal_button, dash.gscale_button, dash.smartflag_button,
-                   dash.uvrange_button, dash.uvtaper_button):
+                   dash.uvrange_button, dash.uvtaper_button, dash.mapsize_button):
         card = button.parentWidget()
         assert card.objectName() == "card"
         # The button heads its card, the options are under it.
@@ -286,3 +286,165 @@ def test_selfcal_converges_with_modelfit_by_default(dash, obs):
     obs.clearmodel()
     obs.addcmp(2.0, 4.0, -2.5, type="gauss", major=0.5, free=["flux"])
     assert "history" not in dash.run_selfcal()
+
+
+def test_map_size_card(dash, obs):
+    """The Map size card: pixels and cell size of every later image. An empty field is chosen from the data; what makes no sense is refused, and leaves the map as it was."""
+    mp = dash.map_panel.current_plot()
+    npix, cell = dash.field_edits["npix"], dash.field_edits["cell"]
+    assert (npix.text(), cell.text()) == ("256", "0.25")
+    radplot = dash.uv_panel.current_plot()
+    revs = mp._revision, radplot._revision
+    npix.setText("512")
+    cell.setText("0.1 mas")
+    dash.mapsize_button.click()
+    assert obs.dmap.shape == (512, 512) and mp.img.image.shape == (512, 512)
+    assert obs.extent[0] == pytest.approx(25.6)
+    assert (npix.text(), cell.text()) == ("512", "0.1")
+    assert mp._revision > revs[0] and radplot._revision == revs[1]     # only the map is made again
+    assert "512x512 pixels of 0.1 mas, a field of 51.2 x 51.2 mas" in dash.output.toPlainText()
+    npix.setText("512x256")
+    dash.run_mapsize()
+    assert obs.dmap.shape == (256, 512) and npix.text() == "512x256"
+    for bad, why in ((("510", "0.1"), "multiple of 4"), (("many", "0.1"), "number of pixels"),
+                     (("1x2x3", "0.1"), "number of pixels"), (("512", "-1"), "positive"), (("512", "fine"), "number of mas"),
+                     (("65536", "0.1"), "a lot of memory")):
+        npix.setText(bad[0])
+        cell.setText(bad[1])
+        dash.output.clear()
+        assert dash.run_mapsize() is None
+        assert why in dash.output.toPlainText()
+        assert obs.dmap.shape == (256, 512) and obs._xinc / difmapy.MAS == pytest.approx(0.1)
+    npix.setText("")
+    cell.setText("")
+    dash.run_mapsize()
+    assert obs._nx == 4096 and obs._xinc / difmapy.MAS == pytest.approx(obs.estimated_resolution() / 10)
+    # Pixels too large for the longest baselines leave them out, and it says so; for all of them, there is no map to make.
+    npix.setText("512")
+    cell.setText("1.5")
+    dash.run_mapsize()
+    assert "on the longest baselines, are left out" in dash.output.toPlainText()
+    assert "fewer than 3 pixels across the beam" in dash.output.toPlainText()
+    cell.setText("20")
+    assert dash.run_mapsize() is None
+    assert "too large for these baselines" in dash.output.toPlainText() and obs._xinc / difmapy.MAS == pytest.approx(1.5)
+
+
+def test_a_new_map_size_keeps_the_view_if_it_can(dash, obs):
+    """The view stays when the field changes, unless it would show what lies outside the part of the map that can be used."""
+    vb = dash.map_panel.current_plot().plot.vb
+    vb.setRange(xRange=(-3, 3), yRange=(-3, 3), padding=0)
+    view = vb.viewRange()
+    obs.mapsize(512, 0.25)
+    dash.follow()
+    assert vb.viewRange() == view
+    obs.mapsize(64, 0.1)                                # 6.4 mas, 3.2 of them usable
+    dash.follow()
+    assert max(vb.viewRange()[0]) == pytest.approx(1.6)  # (the other axis has what the aspect ratio leaves it)
+
+
+def test_one_panel_can_have_the_whole_window(dash, obs):
+    """The button at the right of a panel's tabs hides the other three, which wait to be brought up to date, and brings them back as they were."""
+    from pyqtgraph.Qt import QtCore, QtTest, QtWidgets
+
+    dash.resize(1200, 900)
+    dash.show()
+    top = dash.time_panel.parentWidget()
+    top.setSizes([800, 400])
+    QtWidgets.QApplication.processEvents()
+    sizes = [s.sizes() for s in dash._splitters]
+    everything = (*dash.panels, dash.tabs)
+    vplot, mapplot = dash.time_panel.current_plot(), dash.map_panel.current_plot()
+    for tabs in everything:
+        button = dash.expand_buttons[tabs]
+        assert tabs.cornerWidget() is button and not button.isChecked()
+        QtTest.QTest.mouseClick(button, QtCore.Qt.MouseButton.LeftButton)
+        assert dash.expanded is tabs and button.isChecked()
+        assert [t.isVisible() for t in everything] == [t is tabs for t in everything]
+        QtWidgets.QApplication.processEvents()
+        assert tabs.width() == dash.centralWidget().width() and tabs.height() == dash.centralWidget().height()
+        QtTest.QTest.mouseClick(button, QtCore.Qt.MouseButton.LeftButton)
+        assert dash.expanded is None and all(t.isVisible() for t in everything)
+        QtWidgets.QApplication.processEvents()
+        assert [s.sizes() for s in dash._splitters] == sizes
+    # From one straight to another; out of sight, a plot waits.
+    dash.expand(dash.map_panel)
+    rev = vplot._revision
+    obs.add_window(-10, 10, -10, 10)
+    mapplot.run_clean()
+    assert vplot._revision == rev and vplot.outdated()
+    dash.expand(dash.time_panel)
+    assert vplot._revision > rev and vplot.has_model() and not mapplot.isVisible()
+    # F11 for the panel in use, Esc to go back - also with a plot in focus, which has no use for them.
+    dash.expand(None)
+    dash.activateWindow()
+    mapplot.glw.setFocus()
+    QtWidgets.QApplication.processEvents()
+    QtTest.QTest.keyClick(mapplot.glw, QtCore.Qt.Key.Key_F11)
+    assert dash.expanded is dash.map_panel
+    QtTest.QTest.keyClick(mapplot.glw, QtCore.Qt.Key.Key_Escape)
+    assert dash.expanded is None
+
+
+def test_a_plot_that_could_not_be_drawn_is_tried_again_with_new_data(dash, obs):
+    """A plot that fails leaves a note in its tab, and is tried again once the data or the model have changed - not every half second."""
+    tried = []
+
+    def make(o):
+        tried.append(len(o.model))
+        if not o.model:
+            raise RuntimeError("nothing to draw yet")
+        return RadPlot(o)
+
+    dash._listen()
+    dash.uv_panel.specs[1] = ("fussy", make)
+    dash.uv_panel.setCurrentIndex(1)
+    dash.follow()
+    assert tried == [0] and dash.uv_panel.current_plot() is None
+    assert "fussy could not be drawn: nothing to draw yet" in dash.output.toPlainText()
+    obs.addcmp(2.5, 4.0, -2.5)
+    dash.follow()
+    assert tried == [0, 1] and isinstance(dash.uv_panel.current_plot(), RadPlot)
+
+
+def test_two_dashboards_at_once_both_show_what_is_printed(dash, uvfits_file):
+    dash._listen()
+    before = sys.stdout
+    other = Dashboard(difmapy.load(uvfits_file))
+    for _ in range(3):
+        dash._listen()
+        other._listen()
+    print("to both")
+    assert all(d.output.toPlainText().count("to both") == 1 for d in (dash, other))
+    other.close()
+    print("to one")
+    assert "to one" in dash.output.toPlainText() and "to one" not in other.output.toPlainText()
+    assert sys.stdout is before
+
+
+def test_a_plot_just_drawn_is_up_to_date(dash, obs):
+    """The dashboard looks for plots that are out of date twice a second: drawing one must not put it, or another, out of date - in any tab or view."""
+    obs.addcmp(2.0, 4.0, -2.5, type="gauss", major=0.5, free=["flux", "pos", "major"])
+    obs.add_window(-10, 10, -10, 10)
+    obs.selfcal()
+    obs.gscale()
+    obs.uvweight(robust=0)
+    for panel in dash.panels:
+        for index in range(panel.count()):
+            panel.setCurrentIndex(index)
+            assert panel.current_plot() is not None
+    mp = dash.map_panel.current_plot()
+    for what in ("map", "beam", "clean", "model"):
+        mp.what = what
+        mp.refresh()
+        dash.follow()
+        revs = [p._revision for p in dash.plots()]
+        dash.follow()
+        dash.follow()
+        assert [p._revision for p in dash.plots()] == revs, what
+    # Looking at things changes nothing either.
+    for query in (obs.imstat, obs.noise_stats, obs.mapinfo, obs.scans, obs.spectrum, obs.closure_phases, obs.station_gains):
+        query()
+    obs.copy().clean(10)
+    dash.follow()
+    assert [p._revision for p in dash.plots()] == revs

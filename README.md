@@ -829,10 +829,13 @@ as it was loaded.
 file.ms` from the shell, `difmapy.dashboard()` with no data yet) puts
 every view of the session in one window: `vplot`/`tplot`/`possm` in tabs
 top left, `radplot`/`projplot`/`corplot` top right, `mapplot` bottom
-left, and two tabs of controls bottom right. The plots are the usual
-interactive ones, embedded; whatever changes the data or the model in
-one - a flag edit, a CLEAN, a fit - reloads the others, as `r` would
-(plots in hidden tabs when they are next shown).
+left, and the controls and a Python session bottom right. The plots are the usual
+interactive ones, embedded; whatever changes the data, the model or the
+imaging - a flag edit, a CLEAN, a fit, a command typed in the Python tab
+or at the prompt - reloads those it leaves out of date, as `r` would
+(plots in hidden tabs when they are next shown). The button at the right
+of a panel's tabs (or F11) gives that panel the whole window, and gives
+the window back (or Esc).
 
 **Main** is a column of cards, each command's options under its
 button: **File...** (the platform's own open dialog: a UVFITS file, or a
@@ -843,8 +846,13 @@ at a solution interval; by default converging with `modelfit`, as
 **Gscale** (float scale off by default, as for the command; with **Bayes** ticked it runs
 `gscale(bayes=True)` over the source models ticked under it, the
 Gaussians by default) and **Smart flag** (`smartflag` over all the data, testing the
-phases unless unticked, at the antenna sigma typed); **UV range** and
-**Taper**. **Output** shows everything the
+phases unless unticked, at the antenna sigma typed); **UV range**,
+**Taper** and **Map size** (pixels and cell size; an empty field is
+chosen from the data). **Python** is an interactive IPython session on
+the observation shown: `obs`, and difmap's commands (`clean(200)`,
+`selfcal()`, `addcmp(...)`, loops of them), with history, Tab completion
+and `clean?`. Opened from the `difmapy` prompt, it is that same session.
+**Output** shows everything the
 session prints, and under **Save:** buttons for the restored and dirty
 maps, the dirty beam, the model, the visibilities, the calibration and
 flag tables, and the whole session. A file loaded from the dashboard
@@ -874,11 +882,13 @@ needed. With no solution left, the data behind it are flagged. A new
 drag-to-Applications disk image, `dist/difmapy-<version>.dmg`. The app is
 a native SwiftUI program: its window, toolbar, menus, inspector of
 commands (data, self-calibration, gain scale with its Bayes switch,
-flagging, imaging), open/save panels and Settings window are the
+flagging, imaging, map size), open/save panels and Settings window are the
 system's own.
 Of its four panes, three host difmapy's interactive plots
 (vplot/tplot/possm, radplot/projplot/corplot, mapplot), keys and mouse
-flagging included, and the fourth shows the session's output. Loading, calibrating and saving run in the
+flagging included, and the fourth shows the session's output or the same
+Python session as the dashboard's. The button at the end of a pane's bar
+gives it the whole window. Loading, calibrating and saving run in the
 background while the window stays live. It embeds its own Python (a
 copy of uv's relocatable CPython with difmapy, PySide6-Essentials,
 casatools and the rest installed into it) and on first launch offers to

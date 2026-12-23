@@ -23,7 +23,7 @@ from __future__ import annotations
 
 import numpy as np
 
-from difmapy.outliers import (RAYLEIGH_MEDIAN, _antenna_tables, _gather, _gather_median, _limit, _segments)
+from difmapy.outliers import RAYLEIGH_MEDIAN, _gather_median, _limit, _segments
 
 #: Passes of the test at most: cells it flags leave the references of the next one.
 PASSES = 4

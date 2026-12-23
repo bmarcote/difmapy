@@ -8,9 +8,8 @@ listed here.
 
 !!! note "Licence"
 
-    difmapy is licensed under AGPL-3.0-only. See `NOTICE.md` in the
-    repository for provenance and upstream licensing details. The
-    upstream Difmap source code retains its own terms.
+    difmapy is licensed under AGPL-3.0-only. The upstream Difmap source
+    code retains its own terms.
 
 ## What is ported
 

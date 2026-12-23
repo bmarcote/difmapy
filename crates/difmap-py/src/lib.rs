@@ -6,7 +6,7 @@
 //! wraps this in a friendlier high-level API.
 
 use difmap_core::average::{chanaver, uvaver, RowCalibrator};
-use difmap_core::clean::{clean, map_stats, restore, Window};
+use difmap_core::clean::{clean, clipped_moments, map_stats, restore, Window};
 use difmap_core::closure::{closure_phases, sampling, spectrum};
 use difmap_core::edit::{edit, edit_rows, EditSelection};
 use difmap_core::geom::{clroff, resoff, shift, unshift};
@@ -536,6 +536,7 @@ impl CoreObservation {
         d.set_item("e_bpa", mb.e_bpa)?;
         d.set_item("noise", mb.noise)?;
         d.set_item("nused", mb.nused)?;
+        d.set_item("nbeyond", mb.nbeyond)?;
         self.mb = Some(mb);
         Ok(d)
     }
@@ -1453,6 +1454,22 @@ fn gather_median<'py>(
     }
 }
 
+/// Noise of an image: (mean, rms, number) of its finite pixels, and of
+/// those left after dropping, `niter` times at most, what is more than
+/// `nsigma` rms from the mean.
+#[pyfunction]
+#[allow(clippy::type_complexity)]
+fn clipped_noise(
+    py: Python<'_>,
+    pixels: PyReadonlyArray2<f32>,
+    nsigma: f64,
+    niter: usize,
+) -> PyResult<((f64, f64, usize), (f64, f64, usize))> {
+    let pixels = slice(&pixels)?;
+    let (all, kept) = py.detach(|| clipped_moments(pixels, nsigma, niter));
+    Ok(((all.mean, all.rms, all.npix), (kept.mean, kept.rms, kept.npix)))
+}
+
 /// Every time bin's reference from the bins around it: the median, by
 /// component, of its estimators `a v[first] + b v[second]` (tables
 /// `[width, picks]`, negative: unused), and the sum of their inverse
@@ -1506,6 +1523,7 @@ fn _core(m: &Bound<'_, PyModule>) -> PyResult<()> {
     // takes `__version__` from pyproject.toml via importlib.metadata.
     m.add("__core_version__", env!("CARGO_PKG_VERSION"))?;
     m.add_class::<CoreObservation>()?;
+    m.add_function(wrap_pyfunction!(clipped_noise, m)?)?;
     m.add_function(wrap_pyfunction!(gather_median, m)?)?;
     m.add_function(wrap_pyfunction!(reference, m)?)?;
     Ok(())

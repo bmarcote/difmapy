@@ -125,6 +125,9 @@ pub struct MapBeam {
     pub noise: f64,
     /// Number of visibilities gridded.
     pub nused: usize,
+    /// Number left out because the pixels are too large for their UV
+    /// distance: they are beyond the UV grid.
+    pub nbeyond: usize,
 }
 
 #[derive(thiserror::Error, Debug)]
@@ -133,6 +136,8 @@ pub enum GridError {
     BadDims(usize, usize),
     #[error("invalid cell size")]
     BadCell,
+    #[error("the pixels are too large for these baselines: use a smaller cell size")]
+    CellTooLarge,
     #[error("no data with the current selection/uv range")]
     NoData,
     #[error("no stream selected; call select() first")]
@@ -297,6 +302,7 @@ pub fn invert(ob: &Observation, geom: MapGeom, pars: &InvertPars) -> Result<MapB
     // Collect the usable UV points once (u/v in wavelengths).
     let nif = ob.nif();
     let mut pts: Vec<UVPoint> = Vec::new();
+    let mut nbeyond = 0;
     for row in 0..ob.nrow {
         let u_sec = ob.uvw[row * 3];
         let v_sec = ob.uvw[row * 3 + 1];
@@ -316,6 +322,7 @@ pub fn invert(ob: &Observation, geom: MapGeom, pars: &InvertPars) -> Result<MapB
                 continue;
             }
             if uu.abs() > ulimit || vv.abs() > vlimit {
+                nbeyond += 1;
                 continue;
             }
             let m = stream.model[row * nif + cif];
@@ -329,7 +336,7 @@ pub fn invert(ob: &Observation, geom: MapGeom, pars: &InvertPars) -> Result<MapB
         }
     }
     if pts.is_empty() {
-        return Err(GridError::NoData);
+        return Err(if nbeyond > 0 { GridError::CellTooLarge } else { GridError::NoData });
     }
 
     // UV binning: difmap's point counts for uniform weighting, or the
@@ -529,6 +536,7 @@ pub fn invert(ob: &Observation, geom: MapGeom, pars: &InvertPars) -> Result<MapB
         e_bpa,
         noise,
         nused: pts.len(),
+        nbeyond,
     })
 }
 

@@ -1,7 +1,7 @@
 """UVFITS writer (wobs) and save/get roundtrip tests."""
 
 import numpy as np
-
+import pytest
 
 import difmapy
 from conftest import FLUX, X0_MAS, Y0_MAS
@@ -87,3 +87,32 @@ def test_save_get(uvfits_file, tmp_path):
     # the .mod text format rounds positions to 6 significant digits.
     s1, s2 = o.imstat(), o2.imstat()
     assert abs(s1["rms"] - s2["rms"]) < 1e-3 * FLUX
+
+
+def test_files_are_the_same_however_much_is_read_and_written_at_a_time(uvfits_file, tmp_path, monkeypatch):
+    """The data go by in blocks of rows; where those begin must not show."""
+    from difmapy.io import uvfits
+
+    whole = difmapy.load(uvfits_file)
+    whole.flag(station=whole.antennas[1])
+    whole.wobs(str(tmp_path / "whole.uvf"))
+    monkeypatch.setattr(uvfits, "_CHUNK", 7)
+    whole.wobs(str(tmp_path / "blocks.uvf"))
+    assert (tmp_path / "whole.uvf").read_bytes() == (tmp_path / "blocks.uvf").read_bytes()
+    assert (tmp_path / "whole.uvf").stat().st_size % 2880 == 0
+    back = difmapy.load(str(tmp_path / "blocks.uvf"))
+    for a, b in zip(whole._core.calibrated_cube(), back._core.calibrated_cube()):
+        np.testing.assert_array_equal(np.asarray(a), np.asarray(b))
+    with pytest.raises(OSError, match="exists"):
+        uvfits.save_uvfits(whole._core, str(tmp_path / "whole.uvf"), overwrite=False)
+
+
+def test_a_baseline_with_an_unknown_antenna_is_refused(uvfits_file, tmp_path):
+    from astropy.io import fits
+
+    path = str(tmp_path / "bad.uvf")
+    with fits.open(uvfits_file) as hdul:
+        hdul["AIPS AN"].data["NOSTA"][-1] = 99
+        hdul.writeto(path)
+    with pytest.raises(ValueError, match="unknown antenna"):
+        difmapy.load(path)

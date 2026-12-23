@@ -145,6 +145,12 @@ def _load(path, stokes, channels, mapsize, cell, uvweight, robust=None,
     return obs
 
 
+def rebind(ns, obs):
+    """Make `obs` the observation of the session with the names `ns`, and the commands its."""
+    ns["obs"] = obs
+    ns.update(bind_commands(obs))
+
+
 def make_namespace(obs=None):
     """The session namespace: difmapy, numpy, obs, and bound commands."""
     import numpy as np
@@ -153,32 +159,32 @@ def make_namespace(obs=None):
 
     ns = {"difmapy": difmapy, "np": np, "numpy": np, "obs": obs}
 
-    def rebind(new):
-        """Make `new` the session's observation, and the commands its."""
-        ns["obs"] = new
-        ns.update(bind_commands(new))
-
     @functools.wraps(difmapy.load)
     def load(path, **kwargs):
         # difmapy.load's signature and docstring (every parameter it
         # takes), plus: the commands are rebound to the new observation.
         new = difmapy.load(path, **kwargs)
-        rebind(new)
+        rebind(ns, new)
         new.header()
         return new
 
     def dashboard(block=None):
-        """Open the dashboard on the session's observation (or empty, with no data loaded): every plot in one window, kept in step, with controls to load and calibrate. A file loaded from the dashboard becomes the session's `obs`, and the commands act on it."""
+        """Open the dashboard on the session's observation (or empty, with no data loaded): every plot in one window, kept in step, with controls to load and calibrate. A file loaded from the dashboard becomes the session's `obs`, and the commands act on it; its Python tab is this same session."""
         from difmapy.plots import dashboard as open_dashboard
 
-        return open_dashboard(ns["obs"], block=block, on_load=rebind)
+        return open_dashboard(ns["obs"], block=block, namespace=ns)
 
     ns["load"] = load
     ns["observe"] = load  # difmap's own name for it
     ns["dashboard"] = dashboard
     if obs is not None:
-        rebind(obs)
+        rebind(ns, obs)
     return ns
+
+
+#: What the Python session of the dashboard and of the macOS app opens with.
+CONSOLE_BANNER = ("obs is the observation shown; load, select, clean, selfcal, modelfit, ... act on it, and the plots follow.\n"
+                  "Tab completes, clean? explains, Up recalls, Shift+Enter starts a new line.")
 
 
 def bind_commands(obs):

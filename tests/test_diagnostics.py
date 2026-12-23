@@ -384,7 +384,7 @@ def test_possm_grids_vector_averaged_spectra(obs):
     """possm: a 3x3 grid of baselines by default, each an amplitude panel
     above a phase panel, framed together; amplitude and phase come from
     the vector average over time, and n/p page in vplot's order."""
-    from conftest import FLUX, NCHAN, NIF
+    from conftest import NCHAN, NIF
     from difmapy.plots.base import FRAME_WIDTH
     from difmapy.plots.diagnostics import PossmPlot
     from difmapy.plots.points import VPlot

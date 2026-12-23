@@ -488,7 +488,7 @@ def save_averaged_ms(core, path, overwrite=False, flag_row=True,
         shutil.rmtree(path)
 
     ifs = core.ifs
-    nif, npol = len(ifs), core.npol
+    nif = len(ifs)
     cal, wt = (np.asarray(x) for x in core.calibrated_cube())
     raw = _raw_cube(core)
     flags = np.asarray(core.flags())
@@ -645,7 +645,7 @@ def _write_averaged(tb, src, path, values, stale, rows, cifs, coffs, raw, cal, f
             cubes["WEIGHT_SPECTRUM"] = np.abs(wt).astype(np.float32)
         tb.new_like(path, n, {**values, "WEIGHT": weight, "SIGMA": sigma.astype(np.float32),
                               "FLAG_ROW": flagged if flag_row else np.zeros(n, dtype=bool)},
-                    {name: shapes for name in cubes}, drop=stale)
+                    dict.fromkeys(cubes, shapes), drop=stale)
     finally:
         tb.close()
     tb.open(path, nomodify=False)

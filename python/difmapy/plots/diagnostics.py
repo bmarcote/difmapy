@@ -143,7 +143,6 @@ class CpPlot(_MultiPanel):
         Worked out from which baselines have unflagged data, without computing any closure phase: those are computed a page at a time, since a 28-station array has 3276 triangles (seconds of work for all of them) and a page shows four.
         """
         core = self.obs._core
-        names = core.antenna_names
         if self._triangles is not None:
             return [tuple(sorted(self.obs._ant_index(t) for t in tri))
                     for tri in self._triangles]

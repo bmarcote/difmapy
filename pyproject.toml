@@ -13,7 +13,7 @@ authors = [
 ]
 keywords = ["VLBI", "radio astronomy", "interferometry", "imaging", "difmap"]
 license = "AGPL-3.0-only"
-license-files = ["LICENSE", "NOTICE.md"]
+license-files = ["LICENSE"]
 classifiers = [
     "Development Status :: 3 - Alpha",
     "Intended Audience :: Science/Research",
@@ -29,9 +29,10 @@ dependencies = [
     # The `difmapy` command is an IPython session, so this is a hard
     # dependency rather than an extra.
     "ipython>=8.0",
-    # Interactive plots (pyqtgraph on PySide6).
+    # Interactive plots (pyqtgraph on Qt). PySide6 itself would add the
+    # Qt add-ons (web engine, 3D...): twice the size, and none is used.
     "pyqtgraph>=0.13",
-    "PySide6",
+    "PySide6-Essentials",
 ]
 
 [project.scripts]

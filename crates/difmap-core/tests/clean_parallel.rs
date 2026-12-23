@@ -16,7 +16,7 @@ fn image() -> MapBeam {
     map[400 * nx + 600] = 2.0;
     map[600 * nx + 400] = -2.0;
     MapBeam { geom: MapGeom { nx, ny: nx, xinc: 1.0, yinc: 1.0 }, map, beam,
-              e_bmaj: 1.0, e_bmin: 1.0, e_bpa: 0.0, noise: 0.0, nused: 1 }
+              e_bmaj: 1.0, e_bmin: 1.0, e_bpa: 0.0, noise: 0.0, nused: 1, nbeyond: 0 }
 }
 
 #[test]
@@ -62,7 +62,7 @@ fn clean_thread_scaling() {
         let mut mb = MapBeam {
             geom: MapGeom { nx, ny: nx, xinc: 1.0, yinc: 1.0 },
             map: vec![1.0; nx * nx], beam: vec![0.0; nx * nx],
-            e_bmaj: 1.0, e_bmin: 1.0, e_bpa: 0.0, noise: 0.0, nused: 1,
+            e_bmaj: 1.0, e_bmin: 1.0, e_bpa: 0.0, noise: 0.0, nused: 1, nbeyond: 0,
         };
         mb.beam[nx / 2 * nx + nx / 2] = 1.0;
         let pool = ThreadPoolBuilder::new().num_threads(threads).build().unwrap();
